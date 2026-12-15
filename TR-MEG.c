@@ -1,7 +1,9 @@
 /*
- * TurkceKarakter.c
+ * TR-MEG.c
  * ----------------------------------------------------------------------------
- * ABD (US) klavye düzeninde Alt + harf ile Türkçe karakter yazan küçük araç.
+ * İki iş yapan küçük bir Windows tepsi aracı:
+ *   1) ABD (US) klavye düzeninde Alt + harf ile Türkçe karakter yazar.
+ *   2) Ctrl + Alt + S ile alan seçerek ekran görüntüsü alır (yalnızca panoya).
  *
  *   Alt + C = ç    Alt + Shift + C = Ç
  *   Alt + G = ğ    Alt + Shift + G = Ğ
@@ -27,7 +29,7 @@
  *     gelene kadar iş parçacığını uyutur, boşta CPU %0'dır.
  *
  * Derleme (x64 Native Tools Command Prompt for VS):
- *   cl /nologo /utf-8 /O1 /GS- /W4 /Zl TurkceKarakter.c /link /SUBSYSTEM:WINDOWS /ENTRY:Giris /NODEFAULTLIB /MANIFEST:EMBED kernel32.lib user32.lib gdi32.lib shell32.lib advapi32.lib
+ *   cl /nologo /utf-8 /O1 /GS- /W4 /Zl TR-MEG.c /link /SUBSYSTEM:WINDOWS /ENTRY:Giris /NODEFAULTLIB /MANIFEST:EMBED kernel32.lib user32.lib gdi32.lib shell32.lib advapi32.lib
  * ----------------------------------------------------------------------------
  */
 
@@ -68,10 +70,12 @@ void * __cdecl memcpy(void *hedef, const void *kaynak, size_t adet)
 /* ============================================================================
  * 2) SABİTLER
  * ========================================================================== */
-#define UYGULAMA_ADI        L"TurkceKarakter"
-#define PENCERE_SINIFI      L"TurkceKarakter_GizliPencere"
+#define UYGULAMA_ADI        L"TR-MEG"
+#define PENCERE_SINIFI      L"TR-MEG_GizliPencere"
 /* "Local\" öneki: mutex yalnızca bu kullanıcı oturumunda geçerlidir. */
-#define MUTEX_ADI           L"Local\\TurkceKarakter_TekKopya_Mutex"
+#define MUTEX_ADI           L"Local\\TR-MEG_TekKopya_Mutex"
+/* v1.0.0'daki eski ad: başlangıç kaydı bu adla duruyorsa yeni ada taşınır. */
+#define ESKI_AD             L"TurkceKarakter"
 
 #define RUN_ANAHTARI        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 /* Görev Yöneticisi > Başlangıç uygulamaları sekmesinde "Devre dışı bırak"
@@ -86,7 +90,7 @@ void * __cdecl memcpy(void *hedef, const void *kaynak, size_t adet)
 #define KMT_CIKIS           101            /* menü: Çıkış                           */
 
 #define EKRAN_KISAYOL_ID    100            /* Ctrl+Alt+S kısayolunun kimliği        */
-#define SECIM_SINIFI        L"TurkceKarakter_EkranSecimi"
+#define SECIM_SINIFI        L"TR-MEG_EkranSecimi"
 
 /* "Menü maskeleme" tuşu: 0xE8 Windows'ta hiçbir tuşa atanmamış sanal tuş
  * kodudur. Uygulamalar onu tanımaz, karakter üretmez, kısayol tetiklemez.
@@ -138,7 +142,7 @@ static BOOL  g_ekranKayitli;                 /* Ctrl+Alt+S kaydedilebildi mi    
 static BOOL  g_balonBekliyor;                /* hata balonu henüz gösterilmedi  */
 static WCHAR g_balonMetni[256];
 static BOOL  g_yolGecerli;                   /* exe yolu okunabildi mi          */
-static WCHAR g_runDegeri[MAX_PATH * 2 + 4];  /* "C:\...\TurkceKarakter.exe"     */
+static WCHAR g_runDegeri[MAX_PATH * 2 + 4];  /* "C:\...\TR-MEG.exe"             */
 
 /* ============================================================================
  * 5) KARAKTER GÖNDERME
@@ -322,7 +326,7 @@ static void TepsiSimgesiEkle(void)
     nid.uFlags           = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TEPSI;
     nid.hIcon            = g_ikon;
-    lstrcpynW(nid.szTip, L"Türkçe Karakter — Alt + C G I O S U  |  Ekran görüntüsü: Ctrl+Alt+S", ARRAYSIZE(nid.szTip));
+    lstrcpynW(nid.szTip, L"TR-MEG — Ekran görüntüsü: Ctrl+Alt+S  |  Türkçe: Alt + C G I O S U", ARRAYSIZE(nid.szTip));
 
     if (Shell_NotifyIconW(NIM_ADD, &nid) && g_balonBekliyor) {
         g_balonBekliyor = FALSE;
@@ -449,7 +453,7 @@ static void OtomatikBaslatmaAyarla(BOOL ac)
 
     if (RegCreateKeyExW(HKEY_CURRENT_USER, RUN_ANAHTARI, 0, NULL, 0,
                         KEY_SET_VALUE, NULL, &k, NULL) != ERROR_SUCCESS) {
-        BalonGoster(L"Türkçe Karakter", L"Kayıt defterine erişilemedi.", NIIF_ERROR);
+        BalonGoster(UYGULAMA_ADI, L"Kayıt defterine erişilemedi.", NIIF_ERROR);
         return;
     }
     if (ac) {
@@ -469,7 +473,42 @@ static void OtomatikBaslatmaAyarla(BOOL ac)
     }
 
     if (sonuc != ERROR_SUCCESS)
-        BalonGoster(L"Türkçe Karakter", L"Başlangıç ayarı değiştirilemedi.", NIIF_ERROR);
+        BalonGoster(UYGULAMA_ADI, L"Başlangıç ayarı değiştirilemedi.", NIIF_ERROR);
+}
+
+/* Ad değişikliği (TurkceKarakter -> TR-MEG) için bir kerelik taşıma:
+ * eski adla bir başlangıç kaydı varsa silinir; Görev Yöneticisi'nde devre
+ * dışı bırakılmamışsa aynı kayıt yeni adla ve bu exe'nin yoluyla yazılır.
+ * Eski kayıt yoksa hiçbir şey yapılmaz (kayıt defterine dokunulmaz). */
+static void EskiBaslangicKaydiniTasi(void)
+{
+    HKEY  k;
+    DWORD tur = 0, boyut = 0;
+    BOOL  vardi = FALSE, kapaliydi = FALSE;
+
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_ANAHTARI, 0,
+                      KEY_QUERY_VALUE | KEY_SET_VALUE, &k) != ERROR_SUCCESS)
+        return;
+    if (RegQueryValueExW(k, ESKI_AD, NULL, &tur, NULL, &boyut) == ERROR_SUCCESS) {
+        vardi = TRUE;
+        RegDeleteValueW(k, ESKI_AD);
+    }
+    RegCloseKey(k);
+    if (!vardi) return;
+
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, ONAY_ANAHTARI, 0,
+                      KEY_QUERY_VALUE | KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+        BYTE  veri[16];
+        DWORD b = sizeof(veri);
+        if (RegQueryValueExW(k, ESKI_AD, NULL, &tur, veri, &b) == ERROR_SUCCESS
+            && tur == REG_BINARY && b >= 1)
+            kapaliydi = (veri[0] & 1) != 0;
+        RegDeleteValueW(k, ESKI_AD);
+        RegCloseKey(k);
+    }
+
+    if (!kapaliydi && g_yolGecerli)
+        OtomatikBaslatmaAyarla(TRUE);
 }
 
 /* ============================================================================
@@ -526,8 +565,10 @@ static void MenuGoster(void)
  *      Esc, sağ tık ya da başka pencereye geçmek işlemi iptal eder.
  *   5. Seçim penceresi kapanır, iki görüntü de bellekten silinir.
  *
- * GİZLİLİK: Görüntü hiçbir zaman diske yazılmaz; yalnızca panoya konur.
- * (Windows'un kendi "Pano geçmişi" (Win+V) açıksa Windows onu orada tutar;
+ * GİZLİLİK: Görüntü hiçbir zaman diske yazılmaz, ağa gönderilmez; yalnızca
+ * bu bilgisayarın panosuna konur. Windows'un bulut panosu açık olsa bile
+ * yüklenmemesi için "CanUploadToCloudClipboard = 0" işareti eklenir.
+ * (Yerel "Pano geçmişi" (Win+V) açıksa Windows onu bu bilgisayarda tutar;
  * bu, Windows ayarıdır ve programın kayıt tutması değildir.)
  *
  * KLAVYE: Esc tuşu yalnızca seçim penceresi açıkken, odaktaki KENDİ
@@ -605,6 +646,21 @@ static RECT SecimDikdortgeni(void)
     return r;
 }
 
+/* Windows'un "bulut panosu" (Ayarlar > Sistem > Pano > Cihazlar arasında
+ * eşitle) açık olsa bile ekran görüntüsünün Microsoft hesabı üzerinden diğer
+ * cihazlara YÜKLENMEMESİ için Microsoft'un belgelediği işaret:
+ * "CanUploadToCloudClipboard" biçimi, değeri 0 olan bir DWORD.
+ * Pano açıkken (OpenClipboard ile EmptyClipboard sonrası) çağrılmalıdır. */
+static void BulutaYuklemeyiEngelle(void)
+{
+    UINT    bicim = RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
+    HGLOBAL h;
+    if (!bicim) return;
+    h = GlobalAlloc(GHND, sizeof(DWORD));   /* GHND sıfırlar: değer = 0 = yükleme */
+    if (!h) return;
+    if (!SetClipboardData(bicim, h)) GlobalFree(h);
+}
+
 /* Seçilen alanı panoya CF_DIB (24 bit) olarak koyar. 24 bit seçildi çünkü
  * ekran görüntüsünün alfa baytı 0'dır; 32 bit verilirse bazı programlar
  * görüntüyü tamamen saydam sanıp boş yapıştırır. */
@@ -651,6 +707,7 @@ static BOOL PanoyaKopyala(RECT r)
             if (SetClipboardData(CF_DIB, bellek)) {
                 basarili = TRUE;
                 bellek = NULL;            /* sahiplik artık panoda */
+                BulutaYuklemeyiEngelle();
             }
             CloseClipboard();
         } else {
@@ -842,7 +899,7 @@ static LRESULT CALLBACK PencereIslevi(HWND h, UINT msg, WPARAM w, LPARAM l)
         return 0;
 
     case WM_ZATEN_CALISIYOR:
-        BalonGoster(L"Türkçe Karakter", L"Program zaten çalışıyor (saatin yanındaki simge).", NIIF_INFO);
+        BalonGoster(UYGULAMA_ADI, L"Program zaten çalışıyor (saatin yanındaki simge).", NIIF_INFO);
         return 0;
 
     case WM_CLOSE:
@@ -936,6 +993,7 @@ static int AnaProgram(void)
     g_ikonBizim = (g_ikon != NULL);
     if (!g_ikon) g_ikon = LoadIconW(NULL, IDI_APPLICATION);
 
+    EskiBaslangicKaydiniTasi();
     KisayollariKaydet();
     TepsiSimgesiEkle();
     BellekKirp();

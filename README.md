@@ -1,16 +1,51 @@
-# Türkçe Karakter
+# TR-MEG
 
-ABD (US) klavye düzeninde **Alt + harf** ile Türkçe karakter yazan, ayrıca **Ctrl + Alt + S** ile alan seçerek ekran görüntüsü alan, çok küçük bir Windows tepsi programı.
+![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4)
+![Dil](https://img.shields.io/badge/dil-saf%20C%20%2B%20Win32-555555)
+![3. parti](https://img.shields.io/badge/3.%20parti%20k%C3%BCt%C3%BCphane-0-brightgreen)
+![Ağ](https://img.shields.io/badge/internet%20eri%C5%9Fimi-yok-brightgreen)
+![Boyut](https://img.shields.io/badge/boyut-~15%20KB-blue)
+![Lisans](https://img.shields.io/badge/lisans-MIT-yellow)
 
-- **Saf C + Win32 API.** Hiçbir üçüncü parti kütüphane yok. Microsoft'un C çalışma zamanı (CRT) bile bağlanmıyor.
-- **~15 KB exe, boşta ~100–400 KB RAM, %0 CPU.**
-- **Klavye dinlemez, kayıt tutmaz, internete bağlanmaz.** Bunu aşağıdaki [Doğrulama](#doğrulama) adımlarıyla kendin kontrol edebilirsin.
+### Ekran görüntüsü ve Türkçe karakter. 15 KB. Sıfır üçüncü parti. Sıfır internet.
 
-*English summary: a tiny tray app for Windows 10/11 that types Turkish characters with Alt+letter on a US keyboard layout and takes region screenshots to the clipboard with Ctrl+Alt+S. Pure C/Win32, no CRT, no keyboard hooks, no logging, no network. About 15 KB.*
+Klavye programlarının çoğu her tuşunu dinler. Ekran görüntüsü araçlarının çoğu buluta yükler, hesap ister, arka planda güncelleme kontrol eder. **TR-MEG bunların hiçbirini yapmaz.**
+
+| | |
+|---|---|
+| 📸 **`Ctrl + Alt + S`** | Ekranda bir alan seç, görüntü **panoya** kopyalansın. Win tuşuna ve Ekran Alıntısı Aracı'na bağlı değildir, her uygulamada ve sitede çalışır. |
+| ⌨️ **`Alt + harf`** | ABD (US) klavyede **ç ğ ı ö ş ü / Ç Ğ İ Ö Ş Ü** yaz. |
+
+## 🔒 Neden güvenli?
+
+| | TR-MEG |
+|---|---|
+| **Üçüncü parti kod** | ❌ Yok. Tek bir `.c` dosyası, yalnızca Windows'un kendi API'si. Microsoft'un C çalışma zamanı bile bağlanmıyor. |
+| **İnternet** | ❌ Yok. Ağ kütüphanesi kodda da yok, exe'de de. Güncelleme kontrolü, telemetri ve analitik de yok. |
+| **Klavye dinleme** | ❌ Yok. Keylogger tekniği (hook, Raw Input, tuş yoklama) kullanılmıyor. Windows programa yalnızca kayıtlı 13 kısayoldan birine basıldığını söylüyor. |
+| **Kayıt / log** | ❌ Yok. Hiçbir tuş, karakter, zaman ya da kullanım bilgisi saklanmıyor. |
+| **Ekran görüntüleri** | 🔐 Yalnızca senin panonda. Diske yazılmıyor, ağa gönderilmiyor, Windows bulut panosuna yüklenmesi de engelleniyor. |
+| **Yönetici izni** | ❌ İstemiyor. Sistem dosyalarına dokunmuyor. |
+| **Kaynak** | ✅ Açık. Tamamı tek dosyada, her bölümü Türkçe yorumlarla anlatılmış. |
+| **Kaynak tüketimi** | ✅ ~15 KB exe, boşta birkaç yüz KB RAM, %0 CPU. |
+
+**Bize güvenmek zorunda değilsin, kendin doğrula:** exe'nin kullandığı her DLL'i tek komutla listeleyebilir ([Doğrulama](#doğrulama)) ya da programı kaynaktan kendin derleyebilirsin ([Derleme](#derleme)).
+
+*English: TR-MEG is a tiny Windows 10/11 tray app. Ctrl+Alt+S takes a region screenshot to the clipboard (independent of the Win key and Snipping Tool). Alt+letter types Turkish characters on a US keyboard layout. Pure C/Win32, no CRT, no keyboard hooks, no logging, no network, about 15 KB.*
 
 ---
 
-## Kısayollar
+## 📸 Ekran görüntüsü: `Ctrl + Alt + S`
+
+1. `Ctrl + Alt + S`'ye bas. Ekran o anki haliyle donar ve kararır, imleç artı (+) şekline döner.
+2. Fareyle bir alan çiz ve bırak. Seçilen alan panoya kopyalanır.
+3. İstediğin yere `Ctrl + V` ile yapıştır. Claude Code gibi terminal uygulamalarında `Alt + V` kullanılır.
+
+`Esc`, sağ tık ya da başka pencereye geçmek işlemi iptal eder. Bu durumda pano değişmez. Tüm monitörlerde ve farklı ölçekli (DPI) ekranlarda gerçek piksel çözünürlüğüyle çalışır.
+
+**Gizlilik:** görüntü yalnızca bu bilgisayarın panosuna konur. Diske yazılmaz, ağa gönderilmez. Windows'un "bulut panosu" (cihazlar arası eşitleme) açık olsa bile yüklenmemesi için Microsoft'un `CanUploadToCloudClipboard = 0` işareti eklenir.
+
+## ⌨️ Türkçe karakterler: `Alt + harf`
 
 | Kısayol | Karakter | Kısayol | Karakter |
 |---|---|---|---|
@@ -21,13 +56,11 @@ ABD (US) klavye düzeninde **Alt + harf** ile Türkçe karakter yazan, ayrıca *
 | `Alt + S` | ş | `Alt + Shift + S` | Ş |
 | `Alt + U` | ü | `Alt + Shift + U` | Ü |
 
-**`Ctrl + Alt + S`: ekran görüntüsü.** Ekran donar ve kararır. Fareyle bir alan çizersin, o alan **panoya** kopyalanır. `Esc`, sağ tık ya da başka pencereye geçmek işlemi iptal eder. Win tuşuna ve Windows'un Ekran Alıntısı Aracı'na bağlı değildir, tüm monitörlerde çalışır.
-
-Karakterler Not Defteri, Word, tarayıcılar, VS Code ve Windows Terminal dahil her uygulamada yazılır.
+Not Defteri, Word, tarayıcılar, VS Code ve Windows Terminal dahil her uygulamada çalışır.
 
 ## Kurulum
 
-1. [Releases](../../releases) sayfasından `TurkceKarakter.exe` dosyasını indir ya da [kaynaktan derle](#derleme).
+1. [Releases](../../releases) sayfasından `TR-MEG.exe` dosyasını indir ya da [kaynaktan derle](#derleme).
 2. Exe'yi kalıcı bir klasöre koy ve çalıştır. Saatin yanında kırmızı **ş** simgesi belirir.
 3. Simgeye sağ tıkla → **Windows açılınca başlat** seçeneğini işaretle.
 
@@ -40,14 +73,18 @@ Karakterler Not Defteri, Word, tarayıcılar, VS Code ve Windows Terminal dahil 
 
 Başlangıç kaydı **Görev Yöneticisi (`Ctrl + Shift + Esc`) → Başlangıç uygulamaları** sekmesinde de görünür ve oradan etkinleştirilip devre dışı bırakılabilir. Menüdeki onay kutusu Görev Yöneticisi'ndeki seçimi de okur, ikisi her zaman aynı durumu gösterir.
 
+> **v1.0.0'dan (eski adı "TurkceKarakter") geçenler için:** TR-MEG ilk açılışta eski başlangıç kaydını bulur, siler ve yeni adla yazar. Eski kayıt Görev Yöneticisi'nde devre dışıysa yeni kayıt oluşturulmaz.
+
 ## Nasıl çalışır?
 
 - **Kısayollar** yalnızca `RegisterHotKey` ile kaydedilir. Windows programa sadece "kayıtlı kısayola basıldı" (`WM_HOTKEY`) der. Program başka hiçbir tuşu görmez.
-- **Karakter** `SendInput` + `KEYEVENTF_UNICODE` ile gönderilir, bu yöntem klavye düzeninden bağımsızdır.
-- **Alt sorunu:** Alt basılıyken gönderilen karakter uygulamada menü kısayolu sanılır. Ayrıca harf tuşu kısayol tarafından yutulduğu için Alt bırakılınca menü çubuğu açılır. Program bu yüzden önce atanmamış bir tuşu (`0xE8`, "menü maskesi") basıp bırakır, sonra Alt'ı mantıksal olarak bırakır, en son karakteri gönderir. Hepsi tek, bölünmez bir `SendInput` çağrısında olur. Ayrıntılı açıklama kaynak kodda.
-- **Ekran görüntüsü:** ekran `BitBlt` ile belleğe alınır, seçilen alan 24 bit DIB olarak panoya konur. Diske hiçbir şey yazılmaz.
+- **Ekran görüntüsü:** sanal masaüstü (bütün monitörler) `BitBlt` ile belleğe alınır. Karartılmış kopyası tam ekran bir seçim penceresinde gösterilir. Seçilen alan 24 bit DIB olarak panoya konur. 32 bit verilmez, çünkü bazı programlar alfa kanalı 0 olan görüntüyü saydam sanıp boş yapıştırır.
+- **Türkçe karakter:** `SendInput` + `KEYEVENTF_UNICODE` ile gönderilir, bu yöntem klavye düzeninden bağımsızdır.
+- **Alt sorunu:** Alt basılıyken gönderilen karakter uygulamada menü kısayolu sanılır. Ayrıca harf tuşu kısayol tarafından yutulduğu için Alt bırakılınca menü çubuğu açılır. Program bu yüzden önce atanmamış bir tuşu (`0xE8`, "menü maskesi") basıp bırakır, sonra Alt'ı mantıksal olarak bırakır, en son karakteri gönderir. Hepsi tek, bölünmez bir `SendInput` çağrısında olur.
 - **Boşta hiçbir şey yapmaz:** zamanlayıcı ya da döngü yok. `GetMessage` bir mesaj gelene kadar iş parçacığını uyutur.
 - **Tek kopya:** adlandırılmış bir mutex ile aynı anda yalnızca bir kopya çalışır.
+
+Ayrıntılı açıklamalar kaynak kodda Türkçe yorumlar olarak var.
 
 ## Derleme
 
@@ -60,7 +97,7 @@ derle.bat
 Ya da **x64 Native Tools Command Prompt for VS** içinde:
 
 ```
-cl /nologo /utf-8 /O1 /GS- /W4 /Zl TurkceKarakter.c /link /SUBSYSTEM:WINDOWS /ENTRY:Giris /NODEFAULTLIB /MANIFEST:EMBED kernel32.lib user32.lib gdi32.lib shell32.lib advapi32.lib
+cl /nologo /utf-8 /O1 /GS- /W4 /Zl TR-MEG.c /link /SUBSYSTEM:WINDOWS /ENTRY:Giris /NODEFAULTLIB /MANIFEST:EMBED kernel32.lib user32.lib gdi32.lib shell32.lib advapi32.lib
 ```
 
 ## Doğrulama
@@ -68,7 +105,7 @@ cl /nologo /utf-8 /O1 /GS- /W4 /Zl TurkceKarakter.c /link /SUBSYSTEM:WINDOWS /EN
 Exe'nin hangi DLL'leri kullandığını gör:
 
 ```
-dumpbin /imports TurkceKarakter.exe | findstr /i ".dll"
+dumpbin /imports TR-MEG.exe | findstr /i ".dll"
 ```
 
 Beklenen çıktı yalnızca şu 5 Windows sistem DLL'idir:
@@ -85,17 +122,17 @@ Listede `WS2_32`, `WINHTTP`, `WININET`, `URLMON` (ağ) ya da `VCRUNTIME`/`MSVCR`
 
 ## Bilinen sınırlar
 
+- **Bellek:** ekran görüntüsü alınırken geçici olarak ekran başına ~2 × (genişlik × yükseklik × 4) bayt bellek kullanılır (1920×1080 için ~16 MB). Seçim bitince hemen serbest bırakılır.
+- **Kopya korumalı videolar** (DRM) ekran görüntüsünde siyah görünür.
+- **Pano geçmişi:** Windows'un yerel pano geçmişi (`Win + V`) açıksa, Windows görüntüleri bu bilgisayarda kendi geçmişinde tutar. Bu Windows'un ayarıdır.
 - **Art arda iki Türkçe harf** (örneğin "öğ") yazarken arada Alt'ı bırakıp yeniden basmak gerekir. Bu, Alt tuşunun takılı kalmasını önlemek için bilinçli bir seçim: Alt'ın hâlâ basılı olup olmadığını bilmek için klavyeyi izlemek gerekirdi.
-- `Alt + C/G/I/O/S/U` ve `Ctrl + Alt + S` kısayolları diğer uygulamalara ulaşmaz. Başka bir program bunlardan birini önceden almışsa, hangisinin kaydedilemediği bir kez bildirimle gösterilir. Diğerleri çalışmaya devam eder.
+- `Ctrl + Alt + S` ve `Alt + C/G/I/O/S/U` diğer uygulamalara ulaşmaz. Başka bir program bunlardan birini önceden almışsa, hangisinin kaydedilemediği bir kez bildirimle gösterilir. Diğerleri çalışmaya devam eder.
 - Windows güvenlik gereği, **yönetici olarak çalışan** pencerelere (ör. yönetici terminali) karakter gönderilemez.
-- Ekran görüntüsü sırasında geçici olarak ekran başına ~2 × (genişlik × yükseklik × 4) bayt bellek kullanılır (1920×1080 için ~16 MB). Seçim bitince serbest bırakılır.
-- Windows'un pano geçmişi (`Win + V`) açıksa, Windows görüntüleri kendi geçmişinde tutar. Bu Windows'un ayarıdır.
-- Kopya korumalı videolar (DRM) ekran görüntüsünde siyah görünür.
 
 ## Test listesi
 
-- [ ] Not Defteri, bir tarayıcı, VS Code ve Windows Terminal'de 12 kombinasyonu dene. Alt bırakıldıktan sonra menü açılmamalı.
 - [ ] `Ctrl + Alt + S` ile alan seç, `Ctrl + V` ile yapıştır. `Esc` ile iptal panoyu değiştirmemeli.
+- [ ] Not Defteri, bir tarayıcı, VS Code ve Windows Terminal'de 12 Türkçe karakter kombinasyonunu dene. Alt bırakıldıktan sonra menü açılmamalı.
 - [ ] Görev Yöneticisi → Ayrıntılar: CPU 0, bellek birkaç yüz KB.
 - [ ] Tepsi menüsünde başlangıç onay kutusunu değiştir ve Görev Yöneticisi → Başlangıç uygulamaları sekmesinde aynı durumu gör.
 

@@ -1,5 +1,5 @@
 @echo off
-rem TurkceKarakter.exe'yi derler.
+rem TR-MEG.exe'yi derler.
 rem "x64 Native Tools Command Prompt for VS" icinde calistirilirsa dogrudan derler;
 rem degilse Visual Studio / Build Tools kurulumunu vswhere ile kendisi bulur.
 setlocal
@@ -17,9 +17,9 @@ if not exist "%VCVARS%" (echo vcvars64.bat bulunamadi & exit /b 1)
 call "%VCVARS%" >nul 2>nul
 
 :derle
-cl /nologo /utf-8 /O1 /GS- /W4 /Zl TurkceKarakter.c /link /SUBSYSTEM:WINDOWS /ENTRY:Giris /NODEFAULTLIB /MANIFEST:EMBED kernel32.lib user32.lib gdi32.lib shell32.lib advapi32.lib
+cl /nologo /utf-8 /O1 /GS- /W4 /Zl TR-MEG.c /link /SUBSYSTEM:WINDOWS /ENTRY:Giris /NODEFAULTLIB /MANIFEST:EMBED kernel32.lib user32.lib gdi32.lib shell32.lib advapi32.lib
 if errorlevel 1 exit /b 1
-del /q TurkceKarakter.obj 2>nul
+del /q TR-MEG.obj 2>nul
 echo.
 echo === Ice aktarilan DLL'ler ===
-dumpbin /nologo /imports TurkceKarakter.exe | findstr /i "\.dll"
+dumpbin /nologo /imports TR-MEG.exe | findstr /i "\.dll"

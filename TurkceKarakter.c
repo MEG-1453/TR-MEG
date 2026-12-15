@@ -1,0 +1,957 @@
+/*
+ * TurkceKarakter.c
+ * ----------------------------------------------------------------------------
+ * ABD (US) klavye düzeninde Alt + harf ile Türkçe karakter yazan küçük araç.
+ *
+ *   Alt + C = ç    Alt + Shift + C = Ç
+ *   Alt + G = ğ    Alt + Shift + G = Ğ
+ *   Alt + I = ı    Alt + Shift + I = İ
+ *   Alt + O = ö    Alt + Shift + O = Ö
+ *   Alt + S = ş    Alt + Shift + S = Ş
+ *   Alt + U = ü    Alt + Shift + U = Ü
+ *
+ *   Ctrl + Alt + S = ekran görüntüsü: ekran donar ve kararır, fareyle bir alan
+ *                    seçilir, seçilen alan panoya kopyalanır (Esc/sağ tık =
+ *                    iptal). Win tuşuna ve Ekran Alıntısı Aracı'na bağlı değildir.
+ *                    Görüntü diske YAZILMAZ, yalnızca panoya konur.
+ *
+ * TASARIM KURALLARI
+ *   - Saf C + yalnızca Win32 API. C çalışma zamanı (CRT) bile bağlanmaz
+ *     (/NODEFAULTLIB); bu yüzden exe yalnızca Windows'un kendi DLL'lerini
+ *     içe aktarır: kernel32, user32, gdi32, shell32, advapi32.
+ *   - Klavye DİNLENMEZ. Hook, Raw Input veya GetAsyncKeyState yoktur. Program
+ *     yalnızca RegisterHotKey ile kaydettiği 12 kombinasyondan haberdar olur;
+ *     Windows ona sadece "şu kısayola basıldı" (WM_HOTKEY) mesajı gönderir.
+ *   - Hiçbir şey kaydedilmez, log yoktur, ağ kodu yoktur.
+ *   - Görünür pencere, zamanlayıcı ve meşgul döngü yoktur: GetMessage mesaj
+ *     gelene kadar iş parçacığını uyutur, boşta CPU %0'dır.
+ *
+ * Derleme (x64 Native Tools Command Prompt for VS):
+ *   cl /nologo /utf-8 /O1 /GS- /W4 /Zl TurkceKarakter.c /link /SUBSYSTEM:WINDOWS /ENTRY:Giris /NODEFAULTLIB /MANIFEST:EMBED kernel32.lib user32.lib gdi32.lib shell32.lib advapi32.lib
+ * ----------------------------------------------------------------------------
+ */
+
+#define WIN32_LEAN_AND_MEAN
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+
+#include <windows.h>
+#include <shellapi.h>
+#include <intrin.h>
+
+/* ============================================================================
+ * 1) CRT'SİZ ÇALIŞMA İÇİN GEREKEN İKİ YARDIMCI
+ * ----------------------------------------------------------------------------
+ * CRT bağlanmadığı için derleyicinin yapı sıfırlama/kopyalama sırasında
+ * kendiliğinden çağırabileceği memset ve memcpy'yi biz sağlıyoruz.
+ * __stosb / __movsb tek bir "rep stosb / rep movsb" komutuna dönüşen derleyici
+ * yerleşikleridir (intrinsic); kütüphane değildir.
+ * ========================================================================== */
+#pragma function(memset)
+void * __cdecl memset(void *hedef, int deger, size_t adet)
+{
+    __stosb((unsigned char *)hedef, (unsigned char)deger, adet);
+    return hedef;
+}
+
+#pragma function(memcpy)
+void * __cdecl memcpy(void *hedef, const void *kaynak, size_t adet)
+{
+    __movsb((unsigned char *)hedef, (const unsigned char *)kaynak, adet);
+    return hedef;
+}
+
+/* ============================================================================
+ * 2) SABİTLER
+ * ========================================================================== */
+#define UYGULAMA_ADI        L"TurkceKarakter"
+#define PENCERE_SINIFI      L"TurkceKarakter_GizliPencere"
+/* "Local\" öneki: mutex yalnızca bu kullanıcı oturumunda geçerlidir. */
+#define MUTEX_ADI           L"Local\\TurkceKarakter_TekKopya_Mutex"
+
+#define RUN_ANAHTARI        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+/* Görev Yöneticisi > Başlangıç uygulamaları sekmesinde "Devre dışı bırak"
+ * dendiğinde Windows bu anahtara, aynı ada sahip ikili (binary) bir değer
+ * yazar. İlk baytın en düşük biti 1 ise (ör. 0x03) giriş devre dışıdır. */
+#define ONAY_ANAHTARI       L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+
+#define WM_TEPSI            (WM_APP + 1)   /* tepsi simgesi geri çağrı mesajı      */
+#define WM_ZATEN_CALISIYOR  (WM_APP + 2)   /* ikinci kopya açılmaya çalışınca       */
+#define TEPSI_ID            1
+#define KMT_BASLANGIC       100            /* menü: Windows açılınca başlat         */
+#define KMT_CIKIS           101            /* menü: Çıkış                           */
+
+#define EKRAN_KISAYOL_ID    100            /* Ctrl+Alt+S kısayolunun kimliği        */
+#define SECIM_SINIFI        L"TurkceKarakter_EkranSecimi"
+
+/* "Menü maskeleme" tuşu: 0xE8 Windows'ta hiçbir tuşa atanmamış sanal tuş
+ * kodudur. Uygulamalar onu tanımaz, karakter üretmez, kısayol tetiklemez.
+ * Nerede ve neden kullanıldığı KarakterGonder() içinde anlatılıyor. */
+#define MASKE_TUSU          0xE8
+
+/* ============================================================================
+ * 3) KISAYOL TABLOSU
+ * ----------------------------------------------------------------------------
+ * Her satır: harf tuşu, Alt'a ek olarak gereken değiştirici (Shift ya da
+ * hiçbiri), gönderilecek Unicode karakter ve hata mesajında görünecek ad.
+ * Kısayol kimliği (id) = tablodaki sıra + 1.
+ * ========================================================================== */
+typedef struct {
+    UINT         tus;
+    UINT         ekDegistirici;
+    WCHAR        karakter;
+    const WCHAR *ad;
+} KISAYOL;
+
+static const KISAYOL g_kisayollar[] = {
+    { 'C', 0,         0x00E7, L"Alt+C"       },  /* ç */
+    { 'C', MOD_SHIFT, 0x00C7, L"Alt+Shift+C" },  /* Ç */
+    { 'G', 0,         0x011F, L"Alt+G"       },  /* ğ */
+    { 'G', MOD_SHIFT, 0x011E, L"Alt+Shift+G" },  /* Ğ */
+    { 'I', 0,         0x0131, L"Alt+I"       },  /* ı */
+    { 'I', MOD_SHIFT, 0x0130, L"Alt+Shift+I" },  /* İ */
+    { 'O', 0,         0x00F6, L"Alt+O"       },  /* ö */
+    { 'O', MOD_SHIFT, 0x00D6, L"Alt+Shift+O" },  /* Ö */
+    { 'S', 0,         0x015F, L"Alt+S"       },  /* ş */
+    { 'S', MOD_SHIFT, 0x015E, L"Alt+Shift+S" },  /* Ş */
+    { 'U', 0,         0x00FC, L"Alt+U"       },  /* ü */
+    { 'U', MOD_SHIFT, 0x00DC, L"Alt+Shift+U" },  /* Ü */
+};
+#define KISAYOL_SAYISI ((int)(sizeof(g_kisayollar) / sizeof(g_kisayollar[0])))
+
+/* ============================================================================
+ * 4) GENEL DURUM
+ * ----------------------------------------------------------------------------
+ * Yalnızca çalışma için gereken durum tutulur. Tuş, karakter, zaman veya
+ * kullanım bilgisi hiçbir yerde saklanmaz.
+ * ========================================================================== */
+static HWND  g_pencere;
+static HICON g_ikon;
+static BOOL  g_ikonBizim;                    /* ikonu biz mi oluşturduk?        */
+static UINT  g_taskbarCreated;               /* Gezgin yeniden başlayınca gelir */
+static BOOL  g_kayitli[KISAYOL_SAYISI];      /* hangi kısayol kaydedilebildi    */
+static BOOL  g_ekranKayitli;                 /* Ctrl+Alt+S kaydedilebildi mi    */
+static BOOL  g_balonBekliyor;                /* hata balonu henüz gösterilmedi  */
+static WCHAR g_balonMetni[256];
+static BOOL  g_yolGecerli;                   /* exe yolu okunabildi mi          */
+static WCHAR g_runDegeri[MAX_PATH * 2 + 4];  /* "C:\...\TurkceKarakter.exe"     */
+
+/* ============================================================================
+ * 5) KARAKTER GÖNDERME
+ * ----------------------------------------------------------------------------
+ * SORUN: WM_HOTKEY geldiğinde kullanıcı Alt'ı hâlâ basılı tutuyor. Bu durumda
+ *   (a) Alt basılıyken gönderilen karakter uygulamaya WM_SYSCHAR olarak gider;
+ *       uygulama bunu menü kısayolu (mnemonic) sanar, bip sesi çıkarır ya da
+ *       bir menü açar, karakter yazılmaz. VS Code / tarayıcılar da onu Alt+x
+ *       kısayolu olarak yorumlayabilir.
+ *   (b) Harf tuşunu RegisterHotKey "yuttuğu" için uygulama yalnızca "Alt
+ *       basıldı ... Alt bırakıldı" görür. Arada başka tuş görmediğinden, Alt
+ *       bırakılınca menü çubuğunu etkinleştirir (Not Defteri, Word, VS Code).
+ *
+ * ÇÖZÜM (tek ve bölünmez bir SendInput çağrısı ile, sırasıyla):
+ *   1. Atanmamış 0xE8 tuşuna bas-bırak ("menü maskeleme"). Uygulama artık
+ *      "Alt ile birlikte başka bir tuşa basıldı" görür; Alt bırakıldığında
+ *      menü AÇILMAZ. 0xE8 hiçbir karakter ya da kısayol üretmez.
+ *   2. Sol ve sağ Alt için "bırakıldı" olayı gönder. Böylece Alt mantıksal
+ *      olarak kalkar ve karakter WM_SYSCHAR değil normal WM_CHAR olarak gider.
+ *   3. Karakteri KEYEVENTF_UNICODE ile gönder. Bu yöntem klavye düzeninden
+ *      bağımsızdır; Shift basılı olsa bile karakter değişmez.
+ *
+ * NEDEN "Alt'ın bırakılmasını BEKLEMİYORUZ"? Beklemek için klavyeyi izlemek
+ * (hook ya da GetAsyncKeyState yoklaması) gerekirdi; bu kurallara aykırı.
+ *
+ * NEDEN Alt'ı sonra TEKRAR BASILI HALE GETİRMİYORUZ? Kullanıcı Alt'ı o anda
+ * çoktan bırakmışsa Alt "takılı" kalır ve sonraki her harf Alt+harf olur.
+ * Bunu bilmek için yine klavye durumunu okumak gerekirdi. Takılı tuş riskini
+ * sıfırlamak için Alt'ı bırakılmış bırakıyoruz. Bedeli: iki Türkçe karakteri
+ * art arda yazarken (ör. "öğ") Alt'ı bırakıp yeniden basmak gerekir.
+ *
+ * Gereksiz "bırakıldı" olayları (ör. basılı olmayan sağ Alt için) zararsızdır;
+ * Windows bu durumda tuş durumunu zaten "yukarıda" olarak tutar.
+ * ========================================================================== */
+static void KarakterGonder(WCHAR karakter)
+{
+    INPUT g[6];
+    memset(g, 0, sizeof(g));
+
+    /* 1) Menü maskeleme tuşu: bas, bırak */
+    g[0].type = INPUT_KEYBOARD; g[0].ki.wVk = MASKE_TUSU;
+    g[1].type = INPUT_KEYBOARD; g[1].ki.wVk = MASKE_TUSU;
+    g[1].ki.dwFlags = KEYEVENTF_KEYUP;
+
+    /* 2) Sol Alt ve sağ Alt bırakıldı (sağ Alt "genişletilmiş" tuştur) */
+    g[2].type = INPUT_KEYBOARD; g[2].ki.wVk = VK_LMENU; g[2].ki.wScan = 0x38;
+    g[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    g[3].type = INPUT_KEYBOARD; g[3].ki.wVk = VK_RMENU; g[3].ki.wScan = 0x38;
+    g[3].ki.dwFlags = KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY;
+
+    /* 3) Unicode karakter: bas, bırak (wVk 0, karakter wScan alanında) */
+    g[4].type = INPUT_KEYBOARD; g[4].ki.wScan = karakter;
+    g[4].ki.dwFlags = KEYEVENTF_UNICODE;
+    g[5].type = INPUT_KEYBOARD; g[5].ki.wScan = karakter;
+    g[5].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+
+    /* Tek çağrı: araya kullanıcının ya da başka programın girdisi giremez. */
+    SendInput(6, g, sizeof(INPUT));
+}
+
+/* ============================================================================
+ * 6) BELLEK
+ * ----------------------------------------------------------------------------
+ * Başlangıçta yüklenen ama sonra gerekmeyen sayfaları (ikon çizimi, menü vb.)
+ * çalışma kümesinden çıkarır. Program bir şeye ihtiyaç duyarsa Windows onu
+ * diskten değil bekleme listesinden mikro saniyeler içinde geri getirir.
+ * ========================================================================== */
+static void BellekKirp(void)
+{
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
+/* ============================================================================
+ * 7) TEPSİ SİMGESİ
+ * ========================================================================== */
+
+/* Kaynak (.rc) dosyası olmadan, çalışma anında 32 bit renkli küçük bir ikon
+ * çizer: kırmızı yuvarlak köşeli kare üzerinde beyaz "ş". */
+static HICON IkonOlustur(void)
+{
+    int         cx = GetSystemMetrics(SM_CXSMICON);
+    int         cy = GetSystemMetrics(SM_CYSMICON);
+    BITMAPINFO  bi;
+    void       *bitler = NULL;
+    HDC         ekranDC, dc;
+    HBITMAP     renk, maske;
+    HICON       ikon = NULL;
+
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = cx;
+    bi.bmiHeader.biHeight      = -cy;            /* yukarıdan aşağı satırlar */
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    ekranDC = GetDC(NULL);
+    dc      = CreateCompatibleDC(ekranDC);
+    renk    = CreateDIBSection(ekranDC, &bi, DIB_RGB_COLORS, &bitler, NULL, 0);
+    maske   = CreateBitmap(cx, cy, 1, 1, NULL);  /* tamamı 0 = opak; alfa kanalı kullanılır */
+
+    if (dc && renk && maske && bitler) {
+        HGDIOBJ eskiBmp, eskiFirca, eskiKalem, eskiFont;
+        HBRUSH  firca = CreateSolidBrush(RGB(200, 16, 46));
+        HFONT   font  = CreateFontW(-cy, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                    CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                    DEFAULT_PITCH, L"Segoe UI");
+        RECT    r;
+        DWORD  *piksel = (DWORD *)bitler;
+        int     i;
+
+        memset(bitler, 0, (size_t)cx * (size_t)cy * 4);   /* tamamen saydam */
+
+        eskiBmp   = SelectObject(dc, renk);
+        eskiFirca = SelectObject(dc, firca);
+        eskiKalem = SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(dc, 0, 0, cx + 1, cy + 1, cx / 2, cy / 2);
+
+        eskiFont = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        SetRect(&r, 0, 0, cx, cy);
+        DrawTextW(dc, L"ş", 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        GdiFlush();
+
+        /* GDI alfa kanalını yazmaz: boyanmış her pikseli opak yap,
+         * boyanmamış (tam siyah) pikseller saydam kalsın. */
+        for (i = 0; i < cx * cy; ++i)
+            piksel[i] = (piksel[i] & 0x00FFFFFF) ? (piksel[i] | 0xFF000000) : 0;
+
+        SelectObject(dc, eskiFont);
+        SelectObject(dc, eskiKalem);
+        SelectObject(dc, eskiFirca);
+        SelectObject(dc, eskiBmp);
+        if (font)  DeleteObject(font);
+        if (firca) DeleteObject(firca);
+
+        {
+            ICONINFO ii;
+            memset(&ii, 0, sizeof(ii));
+            ii.fIcon    = TRUE;
+            ii.hbmMask  = maske;
+            ii.hbmColor = renk;
+            ikon = CreateIconIndirect(&ii);   /* bitmap'lerin kopyasını alır */
+        }
+    }
+
+    if (maske)   DeleteObject(maske);
+    if (renk)    DeleteObject(renk);
+    if (dc)      DeleteDC(dc);
+    if (ekranDC) ReleaseDC(NULL, ekranDC);
+    return ikon;
+}
+
+/* Tepsiye balon (Windows 10/11'de bildirim) gönderir. */
+static void BalonGoster(const WCHAR *baslik, const WCHAR *metin, DWORD tur)
+{
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize      = sizeof(nid);
+    nid.hWnd        = g_pencere;
+    nid.uID         = TEPSI_ID;
+    nid.uFlags      = NIF_INFO;
+    nid.dwInfoFlags = tur;
+    lstrcpynW(nid.szInfoTitle, baslik, ARRAYSIZE(nid.szInfoTitle));
+    lstrcpynW(nid.szInfo,      metin,  ARRAYSIZE(nid.szInfo));
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+/* Simgeyi tepsiye ekler. Windows açılırken görev çubuğu henüz hazır
+ * değilse başarısız olabilir; o zaman "TaskbarCreated" gelince yeniden
+ * denenir. Bekleyen hata balonu, simge ilk kez eklenince bir kez gösterilir. */
+static void TepsiSimgesiEkle(void)
+{
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize           = sizeof(nid);
+    nid.hWnd             = g_pencere;
+    nid.uID              = TEPSI_ID;
+    nid.uFlags           = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TEPSI;
+    nid.hIcon            = g_ikon;
+    lstrcpynW(nid.szTip, L"Türkçe Karakter — Alt + C G I O S U  |  Ekran görüntüsü: Ctrl+Alt+S", ARRAYSIZE(nid.szTip));
+
+    if (Shell_NotifyIconW(NIM_ADD, &nid) && g_balonBekliyor) {
+        g_balonBekliyor = FALSE;
+        BalonGoster(L"Bazı kısayollar kaydedilemedi", g_balonMetni, NIIF_WARNING);
+    }
+}
+
+static void TepsiSimgesiSil(void)
+{
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd   = g_pencere;
+    nid.uID    = TEPSI_ID;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+/* ============================================================================
+ * 8) KISAYOLLARI KAYDETME / SİLME
+ * ----------------------------------------------------------------------------
+ * MOD_NOREPEAT: tuş basılı tutulunca kısayol tekrar tekrar tetiklenmez.
+ * Bir kombinasyon başka bir programda kayıtlıysa RegisterHotKey başarısız
+ * olur; program çökmez, diğerleri çalışmaya devam eder ve başarısız olanların
+ * adları tek bir balon bildirimi için toplanır.
+ * ========================================================================== */
+static void KisayollariKaydet(void)
+{
+    int  i;
+    BOOL hataVar = FALSE;
+
+    lstrcpyW(g_balonMetni, L"Başka bir program kullandığı için kaydedilemedi: ");
+
+    for (i = 0; i < KISAYOL_SAYISI; ++i) {
+        g_kayitli[i] = RegisterHotKey(g_pencere, i + 1,
+                                      MOD_ALT | MOD_NOREPEAT | g_kisayollar[i].ekDegistirici,
+                                      g_kisayollar[i].tus);
+        if (!g_kayitli[i]) {
+            if (hataVar) lstrcatW(g_balonMetni, L", ");
+            lstrcatW(g_balonMetni, g_kisayollar[i].ad);   /* en fazla ~230 karakter */
+            hataVar = TRUE;
+        }
+    }
+
+    /* Ekran görüntüsü kısayolu: Ctrl+Alt+S */
+    g_ekranKayitli = RegisterHotKey(g_pencere, EKRAN_KISAYOL_ID,
+                                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'S');
+    if (!g_ekranKayitli) {
+        if (hataVar) lstrcatW(g_balonMetni, L", ");
+        lstrcatW(g_balonMetni, L"Ctrl+Alt+S");
+        hataVar = TRUE;
+    }
+    g_balonBekliyor = hataVar;
+}
+
+static void KisayollariSil(void)
+{
+    int i;
+    if (g_ekranKayitli) {
+        UnregisterHotKey(g_pencere, EKRAN_KISAYOL_ID);
+        g_ekranKayitli = FALSE;
+    }
+    for (i = 0; i < KISAYOL_SAYISI; ++i) {
+        if (g_kayitli[i]) {
+            UnregisterHotKey(g_pencere, i + 1);
+            g_kayitli[i] = FALSE;
+        }
+    }
+}
+
+/* ============================================================================
+ * 9) "WINDOWS AÇILINCA BAŞLAT" (HKCU\...\Run)
+ * ----------------------------------------------------------------------------
+ * HKEY_CURRENT_USER yalnızca bu kullanıcıya aittir; yönetici izni gerekmez.
+ * Aynı giriş Görev Yöneticisi (Ctrl+Shift+Esc) > "Başlangıç uygulamaları"
+ * sekmesinde de görünür ve oradan etkinleştirilip devre dışı bırakılabilir.
+ * Görev Yöneticisi'ndeki seçim StartupApproved anahtarında tutulduğu için
+ * onay kutusu hem Run değerine hem de bu anahtara bakar; ikisi her zaman
+ * aynı durumu gösterir.
+ * ========================================================================== */
+
+/* Görev Yöneticisi'nde "Devre dışı" olarak işaretlenmiş mi? */
+static BOOL GorevYoneticisindeKapaliMi(void)
+{
+    HKEY  k;
+    BYTE  veri[16];
+    DWORD boyut = sizeof(veri), tur = 0;
+    BOOL  kapali = FALSE;
+
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, ONAY_ANAHTARI, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+        return FALSE;
+    if (RegQueryValueExW(k, UYGULAMA_ADI, NULL, &tur, veri, &boyut) == ERROR_SUCCESS
+        && tur == REG_BINARY && boyut >= 1)
+        kapali = (veri[0] & 1) != 0;          /* 0x02 = etkin, 0x03 = devre dışı */
+    RegCloseKey(k);
+    return kapali;
+}
+
+/* Onay kutusu işaretli mi gösterilmeli? Run değeri bu exe'yi göstermeli ve
+ * Görev Yöneticisi'nde devre dışı bırakılmamış olmalı. Exe başka bir yere
+ * taşındıysa eski yol "işaretsiz" sayılır; tıklanınca yeni yol yazılır. */
+static BOOL OtomatikBaslatmaAcikMi(void)
+{
+    static WCHAR deger[MAX_PATH * 2 + 8];
+    HKEY  k;
+    DWORD boyut = sizeof(deger) - sizeof(WCHAR), tur = 0;
+    BOOL  acik = FALSE;
+
+    if (!g_yolGecerli) return FALSE;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, RUN_ANAHTARI, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+        return FALSE;
+    if (RegQueryValueExW(k, UYGULAMA_ADI, NULL, &tur, (BYTE *)deger, &boyut) == ERROR_SUCCESS
+        && (tur == REG_SZ || tur == REG_EXPAND_SZ)) {
+        deger[boyut / sizeof(WCHAR)] = L'\0';   /* sonlandırıcıyı garanti et */
+        acik = (lstrcmpiW(deger, g_runDegeri) == 0);
+    }
+    RegCloseKey(k);
+    return acik && !GorevYoneticisindeKapaliMi();
+}
+
+static void OtomatikBaslatmaAyarla(BOOL ac)
+{
+    HKEY k;
+    LONG sonuc;
+
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, RUN_ANAHTARI, 0, NULL, 0,
+                        KEY_SET_VALUE, NULL, &k, NULL) != ERROR_SUCCESS) {
+        BalonGoster(L"Türkçe Karakter", L"Kayıt defterine erişilemedi.", NIIF_ERROR);
+        return;
+    }
+    if (ac) {
+        sonuc = RegSetValueExW(k, UYGULAMA_ADI, 0, REG_SZ, (const BYTE *)g_runDegeri,
+                               (DWORD)((lstrlenW(g_runDegeri) + 1) * sizeof(WCHAR)));
+    } else {
+        sonuc = RegDeleteValueW(k, UYGULAMA_ADI);
+        if (sonuc == ERROR_FILE_NOT_FOUND) sonuc = ERROR_SUCCESS;
+    }
+    RegCloseKey(k);
+
+    /* Görev Yöneticisi'nin "devre dışı" işaretini temizle. Değer yoksa
+     * Windows girişi "etkin" kabul eder; kapatırken de artık gereksizdir. */
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, ONAY_ANAHTARI, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+        RegDeleteValueW(k, UYGULAMA_ADI);
+        RegCloseKey(k);
+    }
+
+    if (sonuc != ERROR_SUCCESS)
+        BalonGoster(L"Türkçe Karakter", L"Başlangıç ayarı değiştirilemedi.", NIIF_ERROR);
+}
+
+/* ============================================================================
+ * 10) SAĞ TIK MENÜSÜ
+ * ----------------------------------------------------------------------------
+ * Menü her açılışta yeniden oluşturulur, böylece onay kutusu kayıt defterinin
+ * o anki durumunu gösterir. SetForegroundWindow + WM_NULL, menünün dışına
+ * tıklanınca kapanması için Microsoft'un önerdiği yöntemdir.
+ * ========================================================================== */
+static void MenuGoster(void)
+{
+    HMENU menu = CreatePopupMenu();
+    POINT p;
+    BOOL  acik;
+    int   secim;
+
+    if (!menu) return;
+
+    acik = OtomatikBaslatmaAcikMi();
+    AppendMenuW(menu, MF_STRING | (acik ? MF_CHECKED : MF_UNCHECKED)
+                      | (g_yolGecerli ? 0 : MF_GRAYED),
+                KMT_BASLANGIC, L"Windows açılınca başlat");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, KMT_CIKIS, L"Çıkış");
+
+    GetCursorPos(&p);
+    SetForegroundWindow(g_pencere);
+    secim = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON
+                                      | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+                                p.x, p.y, 0, g_pencere, NULL);
+    PostMessageW(g_pencere, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    if (secim == KMT_BASLANGIC)
+        OtomatikBaslatmaAyarla(!acik);
+    else if (secim == KMT_CIKIS)
+        DestroyWindow(g_pencere);          /* temizlik WM_DESTROY içinde */
+
+    BellekKirp();
+}
+
+/* ============================================================================
+ * 11) EKRAN GÖRÜNTÜSÜ (Ctrl+Alt+S)
+ * ----------------------------------------------------------------------------
+ * AKIŞ
+ *   1. Kısayola basılınca tüm sanal masaüstü (bütün monitörler) tek seferde
+ *      belleğe kopyalanır (BitBlt). Ekran bu andaki haliyle "donar"; seçim
+ *      sırasında açılan/kapanan pencereler görüntüyü bozmaz.
+ *   2. Bu görüntünün %50 karartılmış bir kopyası hazırlanır.
+ *   3. Tüm monitörleri kaplayan, en üstte duran bir seçim penceresi açılır:
+ *      karartılmış görüntüyü gösterir, fareyle çizilen dikdörtgenin içini
+ *      orijinal parlaklıkta gösterir.
+ *   4. Fare bırakılınca seçilen alan 24 bit DIB olarak panoya konur.
+ *      Esc, sağ tık ya da başka pencereye geçmek işlemi iptal eder.
+ *   5. Seçim penceresi kapanır, iki görüntü de bellekten silinir.
+ *
+ * GİZLİLİK: Görüntü hiçbir zaman diske yazılmaz; yalnızca panoya konur.
+ * (Windows'un kendi "Pano geçmişi" (Win+V) açıksa Windows onu orada tutar;
+ * bu, Windows ayarıdır ve programın kayıt tutması değildir.)
+ *
+ * KLAVYE: Esc tuşu yalnızca seçim penceresi açıkken, odaktaki KENDİ
+ * penceremize gelen sıradan WM_KEYDOWN mesajıyla okunur. Bu genel bir
+ * klavye dinleme değildir; pencere kapanınca hiçbir tuş görülmez.
+ *
+ * BELLEK: Görüntü geçici olarak ekran başına ~2 x (genişlik x yükseklik x 4)
+ * bayt tutar (1920x1080 için ~16 MB). Seçim bitince hepsi serbest bırakılır,
+ * program boşta yine birkaç yüz KB'a döner.
+ * ========================================================================== */
+
+typedef struct {
+    HWND    pencere;          /* seçim penceresi (açıkken NULL değil)        */
+    int     x, y, w, h;       /* sanal masaüstünün konumu ve boyutu          */
+    HDC     dcAcik;           /* orijinal görüntü                            */
+    HBITMAP bmpAcik, eskiAcik;
+    DWORD  *bitAcik;
+    HDC     dcKoyu;           /* karartılmış kopya                           */
+    HBITMAP bmpKoyu, eskiKoyu;
+    HBRUSH  cerceve;          /* seçim çerçevesi rengi                       */
+    BOOL    surukleniyor;
+    POINT   bas, son;         /* sürükleme başlangıç ve bitiş noktası        */
+} SECIM;
+
+static SECIM g_secim;
+
+/* 32 bit, yukarıdan aşağı (top-down) bir DIB oluşturur; piksellere doğrudan
+ * erişilebilir (bitler). */
+static HBITMAP DibOlustur(int w, int h, DWORD **bitler)
+{
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = w;
+    bi.bmiHeader.biHeight      = -h;
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    *bitler = NULL;
+    return CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)bitler, NULL, 0);
+}
+
+/* Seçim penceresini kapatır ve tüm geçici görüntüleri bellekten siler. */
+static void SecimKapat(void)
+{
+    if (g_secim.pencere) {
+        HWND p = g_secim.pencere;
+        g_secim.pencere = NULL;
+        DestroyWindow(p);
+    }
+    if (g_secim.dcAcik) { SelectObject(g_secim.dcAcik, g_secim.eskiAcik); DeleteDC(g_secim.dcAcik); }
+    if (g_secim.dcKoyu) { SelectObject(g_secim.dcKoyu, g_secim.eskiKoyu); DeleteDC(g_secim.dcKoyu); }
+    if (g_secim.bmpAcik) DeleteObject(g_secim.bmpAcik);
+    if (g_secim.bmpKoyu) DeleteObject(g_secim.bmpKoyu);
+    if (g_secim.cerceve) DeleteObject(g_secim.cerceve);
+    memset(&g_secim, 0, sizeof(g_secim));
+    BellekKirp();
+}
+
+/* Sürüklenen dikdörtgeni (pencere koordinatlarında) düzgün ve ekran
+ * sınırları içinde döndürür. Henüz sürükleme yoksa boş dikdörtgen. */
+static RECT SecimDikdortgeni(void)
+{
+    RECT r;
+    SetRectEmpty(&r);
+    if (!g_secim.surukleniyor) return r;
+    r.left   = min(g_secim.bas.x, g_secim.son.x);
+    r.top    = min(g_secim.bas.y, g_secim.son.y);
+    r.right  = max(g_secim.bas.x, g_secim.son.x);
+    r.bottom = max(g_secim.bas.y, g_secim.son.y);
+    if (r.left < 0) r.left = 0;
+    if (r.top  < 0) r.top  = 0;
+    if (r.right  > g_secim.w) r.right  = g_secim.w;
+    if (r.bottom > g_secim.h) r.bottom = g_secim.h;
+    return r;
+}
+
+/* Seçilen alanı panoya CF_DIB (24 bit) olarak koyar. 24 bit seçildi çünkü
+ * ekran görüntüsünün alfa baytı 0'dır; 32 bit verilirse bazı programlar
+ * görüntüyü tamamen saydam sanıp boş yapıştırır. */
+static BOOL PanoyaKopyala(RECT r)
+{
+    int     w = r.right - r.left, h = r.bottom - r.top, x, y, deneme;
+    DWORD   satir = ((DWORD)w * 3 + 3) & ~3u;          /* satırlar 4 bayta hizalı */
+    SIZE_T  boyut = sizeof(BITMAPINFOHEADER) + (SIZE_T)satir * (SIZE_T)h;
+    HGLOBAL bellek = GlobalAlloc(GHND, boyut);         /* sıfırlanmış, taşınabilir */
+    BYTE   *p;
+    BOOL    basarili = FALSE;
+
+    if (!bellek) return FALSE;
+    p = (BYTE *)GlobalLock(bellek);
+    if (!p) { GlobalFree(bellek); return FALSE; }
+
+    {
+        BITMAPINFOHEADER *bh = (BITMAPINFOHEADER *)p;
+        bh->biSize        = sizeof(BITMAPINFOHEADER);
+        bh->biWidth       = w;
+        bh->biHeight      = h;                         /* pozitif = aşağıdan yukarı */
+        bh->biPlanes      = 1;
+        bh->biBitCount    = 24;
+        bh->biCompression = BI_RGB;
+        bh->biSizeImage   = satir * (DWORD)h;
+    }
+    for (y = 0; y < h; ++y) {
+        BYTE        *hedef  = p + sizeof(BITMAPINFOHEADER) + (SIZE_T)(h - 1 - y) * satir;
+        const DWORD *kaynak = g_secim.bitAcik + (SIZE_T)(r.top + y) * (SIZE_T)g_secim.w + r.left;
+        for (x = 0; x < w; ++x) {
+            DWORD px = kaynak[x];                      /* bellekte sıra: B G R A */
+            hedef[x * 3 + 0] = (BYTE)(px);
+            hedef[x * 3 + 1] = (BYTE)(px >> 8);
+            hedef[x * 3 + 2] = (BYTE)(px >> 16);
+        }
+    }
+    GlobalUnlock(bellek);
+
+    /* Pano o an başka bir programda açıksa birkaç kez kısa süre bekleyip
+     * yeniden dene (en fazla ~100 ms; sürekli döngü değildir). */
+    for (deneme = 0; deneme < 5 && !basarili; ++deneme) {
+        if (OpenClipboard(g_secim.pencere)) {
+            EmptyClipboard();
+            if (SetClipboardData(CF_DIB, bellek)) {
+                basarili = TRUE;
+                bellek = NULL;            /* sahiplik artık panoda */
+            }
+            CloseClipboard();
+        } else {
+            Sleep(20);
+        }
+    }
+    if (bellek) GlobalFree(bellek);
+    return basarili;
+}
+
+/* Seçim çerçevesinin çizildiği alanı (çerçeve dahil) yeniden çizdirir. */
+static void SecimAlaniniYenile(RECT r)
+{
+    if (IsRectEmpty(&r)) return;
+    InflateRect(&r, 3, 3);
+    InvalidateRect(g_secim.pencere, &r, FALSE);
+}
+
+static LRESULT CALLBACK SecimIslevi(HWND h, UINT msg, WPARAM w, LPARAM l)
+{
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;                             /* arka planı WM_PAINT çizer: titreme olmaz */
+
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC  dc = BeginPaint(h, &ps);
+        RECT s  = SecimDikdortgeni();
+        BOOL var = !IsRectEmpty(&s);
+        int  kayit = SaveDC(dc);
+
+        /* Seçimin dışını karartılmış görüntüyle boya */
+        if (var) ExcludeClipRect(dc, s.left, s.top, s.right, s.bottom);
+        BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top,
+               ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top,
+               g_secim.dcKoyu, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+        RestoreDC(dc, kayit);
+
+        /* Seçimin içini orijinal görüntüyle boya, dışına 2 piksel çerçeve çiz */
+        if (var) {
+            RECT c = s;
+            BitBlt(dc, s.left, s.top, s.right - s.left, s.bottom - s.top,
+                   g_secim.dcAcik, s.left, s.top, SRCCOPY);
+            InflateRect(&c, 1, 1); FrameRect(dc, &c, g_secim.cerceve);
+            InflateRect(&c, 1, 1); FrameRect(dc, &c, g_secim.cerceve);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
+
+    case WM_LBUTTONDOWN:
+        SetCapture(h);                        /* fare pencere dışına çıksa da izlensin */
+        g_secim.surukleniyor = TRUE;
+        g_secim.bas.x = g_secim.son.x = (int)(short)LOWORD(l);
+        g_secim.bas.y = g_secim.son.y = (int)(short)HIWORD(l);
+        return 0;
+
+    case WM_MOUSEMOVE:
+        if (g_secim.surukleniyor) {
+            RECT eski = SecimDikdortgeni();
+            g_secim.son.x = (int)(short)LOWORD(l);
+            g_secim.son.y = (int)(short)HIWORD(l);
+            SecimAlaniniYenile(eski);
+            SecimAlaniniYenile(SecimDikdortgeni());
+        }
+        return 0;
+
+    case WM_LBUTTONUP:
+        if (g_secim.surukleniyor) {
+            RECT r = SecimDikdortgeni();
+            ReleaseCapture();
+            /* Sürüklemeden tıklamak (2 pikselden küçük alan) iptal sayılır. */
+            if (r.right - r.left >= 2 && r.bottom - r.top >= 2)
+                PanoyaKopyala(r);
+            SecimKapat();
+        }
+        return 0;
+
+    case WM_RBUTTONUP:
+        PostMessageW(h, WM_CLOSE, 0, 0);
+        return 0;
+
+    case WM_KEYDOWN:
+        if (w == VK_ESCAPE) PostMessageW(h, WM_CLOSE, 0, 0);
+        return 0;
+
+    case WM_ACTIVATE:
+        /* Kullanıcı başka pencereye geçerse (Alt+Tab vb.) seçimi iptal et.
+         * Mesajı kendi kuyruğumuza bırakıyoruz: etkinleştirme sırasında
+         * pencereyi yok etmek güvenli değildir. */
+        if (LOWORD(w) == WA_INACTIVE && g_secim.pencere == h)
+            PostMessageW(h, WM_CLOSE, 0, 0);
+        break;                                /* varsayılan işlem odağı ayarlar */
+
+    case WM_CLOSE:
+        if (g_secim.pencere == h) SecimKapat();
+        return 0;
+    }
+    return DefWindowProcW(h, msg, w, l);
+}
+
+/* Ctrl+Alt+S: ekranı dondur, seçim penceresini aç. */
+static void EkranGoruntusuBaslat(void)
+{
+    HDC   ekran;
+    DWORD i, adet;
+
+    if (g_secim.pencere) return;              /* zaten açık */
+
+    memset(&g_secim, 0, sizeof(g_secim));
+    g_secim.x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    g_secim.y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    g_secim.w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    g_secim.h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (g_secim.w <= 0 || g_secim.h <= 0) return;
+
+    /* 1) Ekranı yakala */
+    g_secim.bmpAcik = DibOlustur(g_secim.w, g_secim.h, &g_secim.bitAcik);
+    g_secim.dcAcik  = CreateCompatibleDC(NULL);
+    {
+        DWORD *bitKoyu;
+        g_secim.bmpKoyu = DibOlustur(g_secim.w, g_secim.h, &bitKoyu);
+        g_secim.dcKoyu  = CreateCompatibleDC(NULL);
+        if (!g_secim.bmpAcik || !g_secim.dcAcik || !g_secim.bmpKoyu || !g_secim.dcKoyu || !bitKoyu) {
+            SecimKapat();
+            return;
+        }
+        g_secim.eskiAcik = SelectObject(g_secim.dcAcik, g_secim.bmpAcik);
+        g_secim.eskiKoyu = SelectObject(g_secim.dcKoyu, g_secim.bmpKoyu);
+
+        ekran = GetDC(NULL);
+        /* CAPTUREBLT: katmanlı pencereler (araç ipuçları, bazı menüler) da gelsin */
+        BitBlt(g_secim.dcAcik, 0, 0, g_secim.w, g_secim.h, ekran,
+               g_secim.x, g_secim.y, SRCCOPY | CAPTUREBLT);
+        ReleaseDC(NULL, ekran);
+        GdiFlush();
+
+        /* 2) %50 karartılmış kopya: her renk kanalını yarıya indir */
+        adet = (DWORD)g_secim.w * (DWORD)g_secim.h;
+        for (i = 0; i < adet; ++i)
+            bitKoyu[i] = (g_secim.bitAcik[i] >> 1) & 0x007F7F7F;
+    }
+    g_secim.cerceve = CreateSolidBrush(RGB(232, 17, 35));
+
+    /* 3) Seçim penceresi: tüm monitörleri kaplar, en üstte durur, görev
+     *    çubuğunda görünmez. İmleç artı (+) şeklindedir (sınıfta ayarlı). */
+    g_secim.pencere = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, SECIM_SINIFI, L"",
+                                      WS_POPUP, g_secim.x, g_secim.y, g_secim.w, g_secim.h,
+                                      NULL, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_secim.pencere) { SecimKapat(); return; }
+
+    ShowWindow(g_secim.pencere, SW_SHOW);
+    /* Kısayol mesajı alan süreç ön plana geçebilir; Esc'in bize gelmesi
+     * için seçim penceresini etkinleştiriyoruz. */
+    SetForegroundWindow(g_secim.pencere);
+    SetFocus(g_secim.pencere);
+    UpdateWindow(g_secim.pencere);
+}
+
+/* ============================================================================
+ * 12) GİZLİ PENCERENİN MESAJ İŞLEYİCİSİ
+ * ----------------------------------------------------------------------------
+ * Pencere hiç gösterilmez; yalnızca mesaj almak için vardır. HWND_MESSAGE
+ * yerine gizli bir üst düzey pencere kullanılmasının nedeni: Gezgin
+ * (explorer.exe) yeniden başlarsa yayınlanan "TaskbarCreated" mesajı yalnızca
+ * üst düzey pencerelere ulaşır; simgeyi yeniden eklemek için bu gerekir.
+ * ========================================================================== */
+static LRESULT CALLBACK PencereIslevi(HWND h, UINT msg, WPARAM w, LPARAM l)
+{
+    if (g_taskbarCreated != 0 && msg == g_taskbarCreated) {
+        TepsiSimgesiEkle();
+        return 0;
+    }
+
+    switch (msg) {
+    case WM_HOTKEY: {
+        /* Windows bize yalnızca kısayol kimliğini söyler; başka tuş görmeyiz. */
+        int id = (int)w;
+        if (id == EKRAN_KISAYOL_ID)
+            EkranGoruntusuBaslat();
+        else if (id >= 1 && id <= KISAYOL_SAYISI)
+            KarakterGonder(g_kisayollar[id - 1].karakter);
+        return 0;
+    }
+
+    case WM_TEPSI:
+        if (LOWORD(l) == WM_RBUTTONUP || LOWORD(l) == WM_CONTEXTMENU)
+            MenuGoster();
+        return 0;
+
+    case WM_ZATEN_CALISIYOR:
+        BalonGoster(L"Türkçe Karakter", L"Program zaten çalışıyor (saatin yanındaki simge).", NIIF_INFO);
+        return 0;
+
+    case WM_CLOSE:
+        DestroyWindow(h);
+        return 0;
+
+    case WM_DESTROY:
+        /* Çıkış temizliği: açık seçim ekranı, kısayol kayıtları, tepsi simgesi. */
+        SecimKapat();
+        KisayollariSil();
+        TepsiSimgesiSil();
+        if (g_ikonBizim && g_ikon) DestroyIcon(g_ikon);
+        g_ikon = NULL;
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, w, l);
+}
+
+/* ============================================================================
+ * 13) ANA AKIŞ
+ * ========================================================================== */
+
+/* Monitör başına DPI farkındalığı (Per-Monitor V2). Farklı ölçekli
+ * monitörlerde ekran görüntüsü gerçek piksellerle, bulanıklaşmadan alınır.
+ * İşlev Windows 10 1703'ten beri var; daha eskiyse eski yönteme düşülür.
+ * GetProcAddress ile çağrılır ki eski sistemde program açılmamazlık etmesin. */
+static void DpiFarkindaligiAc(void)
+{
+    typedef BOOL (WINAPI *DPI_ISLEVI)(DPI_AWARENESS_CONTEXT);
+    HMODULE    user32 = GetModuleHandleW(L"user32.dll");
+    DPI_ISLEVI islev  = user32 ? (DPI_ISLEVI)GetProcAddress(user32, "SetProcessDpiAwarenessContext") : NULL;
+    if (!islev || !islev(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+        SetProcessDPIAware();
+}
+static int AnaProgram(void)
+{
+    HINSTANCE   hi = GetModuleHandleW(NULL);
+    HANDLE      mutex;
+    WNDCLASSEXW wc;
+    MSG         msg;
+
+    /* Tek kopya: aynı adlı mutex zaten varsa başka bir kopya çalışıyordur.
+     * O kopyaya "zaten çalışıyorum" balonu göstermesini söyleyip çıkarız. */
+    mutex = CreateMutexW(NULL, FALSE, MUTEX_ADI);
+    if (!mutex) return 1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND eski = FindWindowW(PENCERE_SINIFI, NULL);
+        if (eski) PostMessageW(eski, WM_ZATEN_CALISIYOR, 0, 0);
+        CloseHandle(mutex);
+        return 0;
+    }
+
+    /* Yüksek DPI / çoklu monitörde tepsi ikonu ve ekran görüntüsü net olsun. */
+    DpiFarkindaligiAc();
+
+    /* Run kaydına yazılacak değer: tırnak içinde exe'nin tam yolu. */
+    {
+        static WCHAR yol[MAX_PATH * 2];
+        DWORD n = GetModuleFileNameW(NULL, yol, ARRAYSIZE(yol));
+        if (n > 0 && n < ARRAYSIZE(yol)) {
+            lstrcpyW(g_runDegeri, L"\"");
+            lstrcatW(g_runDegeri, yol);
+            lstrcatW(g_runDegeri, L"\"");
+            g_yolGecerli = TRUE;
+        }
+    }
+
+    g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = PencereIslevi;
+    wc.hInstance     = hi;
+    wc.lpszClassName = PENCERE_SINIFI;
+    if (!RegisterClassExW(&wc)) { CloseHandle(mutex); return 1; }
+
+    /* Ekran görüntüsü seçim penceresinin sınıfı: artı (+) imleç. */
+    wc.lpfnWndProc   = SecimIslevi;
+    wc.lpszClassName = SECIM_SINIFI;
+    wc.hCursor       = LoadCursorW(NULL, IDC_CROSS);
+    if (!RegisterClassExW(&wc)) { CloseHandle(mutex); return 1; }
+
+    /* WS_POPUP + gösterilmiyor + WS_EX_TOOLWINDOW: ekranda ve görev
+     * çubuğunda hiçbir şey görünmez. */
+    g_pencere = CreateWindowExW(WS_EX_TOOLWINDOW, PENCERE_SINIFI, UYGULAMA_ADI, WS_POPUP,
+                                0, 0, 0, 0, NULL, NULL, hi, NULL);
+    if (!g_pencere) { CloseHandle(mutex); return 1; }
+
+    g_ikon = IkonOlustur();
+    g_ikonBizim = (g_ikon != NULL);
+    if (!g_ikon) g_ikon = LoadIconW(NULL, IDI_APPLICATION);
+
+    KisayollariKaydet();
+    TepsiSimgesiEkle();
+    BellekKirp();
+
+    /* Mesaj döngüsü: GetMessage mesaj gelene kadar iş parçacığını uyutur.
+     * Zamanlayıcı ya da yoklama yok; boşta CPU kullanımı %0. */
+    while (GetMessageW(&msg, NULL, 0, 0) > 0)
+        DispatchMessageW(&msg);
+
+    CloseHandle(mutex);
+    return 0;
+}
+
+/* CRT olmadığı için giriş noktası doğrudan budur (/ENTRY:Giris).
+ * main/WinMain yerine çalışır ve süreci ExitProcess ile bitirir. */
+void WINAPI Giris(void)
+{
+    ExitProcess((UINT)AnaProgram());
+}

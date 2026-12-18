@@ -89,8 +89,11 @@ void * __cdecl memcpy(void *hedef, const void *kaynak, size_t adet)
 #define KMT_BASLANGIC       100            /* menü: Windows açılınca başlat         */
 #define KMT_CIKIS           101            /* menü: Çıkış                           */
 
-#define EKRAN_KISAYOL_ID    100            /* Ctrl+Alt+S kısayolunun kimliği        */
 #define SECIM_SINIFI        L"TR-MEG_EkranSecimi"
+
+/* Kullanıcının açıp kapattığı özellik ayarları burada DWORD olarak durur.
+ * Yalnızca kullanıcı bir ayarı değiştirdiğinde yazılır; kullanım verisi değildir. */
+#define AYAR_ANAHTARI       L"Software\\TR-MEG"
 
 /* "Menü maskeleme" tuşu: 0xE8 Windows'ta hiçbir tuşa atanmamış sanal tuş
  * kodudur. Uygulamalar onu tanımaz, karakter üretmez, kısayol tetiklemez.
@@ -98,33 +101,73 @@ void * __cdecl memcpy(void *hedef, const void *kaynak, size_t adet)
 #define MASKE_TUSU          0xE8
 
 /* ============================================================================
- * 3) KISAYOL TABLOSU
+ * 3) ÖZELLİKLER VE KISAYOL TABLOSU
  * ----------------------------------------------------------------------------
- * Her satır: harf tuşu, Alt'a ek olarak gereken değiştirici (Shift ya da
- * hiçbiri), gönderilecek Unicode karakter ve hata mesajında görünecek ad.
- * Kısayol kimliği (id) = tablodaki sıra + 1.
+ * Program birkaç bağımsız özellikten oluşur. Her özellik kontrol panelinden
+ * açılıp kapatılabilir; kapalı bir özelliğin kısayolları Windows'a hiç
+ * kaydedilmez (o tuşlar diğer programlara serbest kalır).
+ *
+ * Kısayol tablosundaki her satır: değiştiriciler, tuş, ait olduğu özellik,
+ * yapılacak işlem, (Türkçe karakterler için) gönderilecek karakter ve
+ * kullanıcıya gösterilecek ad. Kısayol kimliği (id) = tablodaki sıra + 1.
  * ========================================================================== */
+typedef enum {
+    OZ_EKRAN,           /* Ctrl+Alt+S: ekran görüntüsü           */
+    OZ_TURKCE,          /* Alt+harf: Türkçe karakterler          */
+    OZ_TUTTUR,          /* Ctrl+Alt+T: pencereyi hep üstte tut    */
+    OZ_GOZAT,           /* Ctrl+Alt+G: tutturulanları geçici indir */
+    OZ_DEGISTIRICI,     /* Ctrl+Alt+W: pencere değiştirici        */
+    OZ_SIRALI,          /* Ctrl+Alt+Aşağı/Yukarı: sırayla geçiş   */
+    OZ_SAYISI
+} OZELLIK;
+
+typedef enum {
+    IS_KARAKTER, IS_EKRAN, IS_TUTTUR, IS_GOZAT, IS_DEGISTIRICI, IS_ASAGI, IS_YUKARI
+} ISLEM;
+
 typedef struct {
+    const WCHAR *ad;        /* panelde görünen ad                      */
+    const WCHAR *kisayol;   /* panelde görünen kısayol                 */
+    const WCHAR *ayar;      /* HKCU\Software\TR-MEG altındaki değer adı */
+} OZELLIK_BILGI;
+
+static const OZELLIK_BILGI g_ozellikler[OZ_SAYISI] = {
+    { L"Ekran görüntüsü (alan seç, panoya kopyala)", L"Ctrl+Alt+S",        L"EkranGoruntusu"     },
+    { L"Türkçe karakterler (ç ğ ı ö ş ü)",           L"Alt + C G I O S U", L"TurkceKarakter"     },
+    { L"Pencereyi tuttur / bırak (hep üstte)",        L"Ctrl+Alt+T",        L"Tuttur"             },
+    { L"Göz at (tutturulanları geçici indir)",        L"Ctrl+Alt+G",        L"GozAt"              },
+    { L"Pencere değiştirici (listeden seç)",          L"Ctrl+Alt+W",        L"PencereDegistirici" },
+    { L"Sırayla geçiş (alttaki pencereye)",           L"Ctrl+Alt+↓ / ↑",    L"SiraylaGecis"       },
+};
+
+typedef struct {
+    UINT         degistirici;   /* MOD_ALT / MOD_CONTROL / MOD_SHIFT birleşimi */
     UINT         tus;
-    UINT         ekDegistirici;
+    int          ozellik;
+    int          islem;
     WCHAR        karakter;
     const WCHAR *ad;
 } KISAYOL;
 
+#define CA (MOD_CONTROL | MOD_ALT)
+#define AS (MOD_ALT | MOD_SHIFT)
 static const KISAYOL g_kisayollar[] = {
-    { 'C', 0,         0x00E7, L"Alt+C"       },  /* ç */
-    { 'C', MOD_SHIFT, 0x00C7, L"Alt+Shift+C" },  /* Ç */
-    { 'G', 0,         0x011F, L"Alt+G"       },  /* ğ */
-    { 'G', MOD_SHIFT, 0x011E, L"Alt+Shift+G" },  /* Ğ */
-    { 'I', 0,         0x0131, L"Alt+I"       },  /* ı */
-    { 'I', MOD_SHIFT, 0x0130, L"Alt+Shift+I" },  /* İ */
-    { 'O', 0,         0x00F6, L"Alt+O"       },  /* ö */
-    { 'O', MOD_SHIFT, 0x00D6, L"Alt+Shift+O" },  /* Ö */
-    { 'S', 0,         0x015F, L"Alt+S"       },  /* ş */
-    { 'S', MOD_SHIFT, 0x015E, L"Alt+Shift+S" },  /* Ş */
-    { 'U', 0,         0x00FC, L"Alt+U"       },  /* ü */
-    { 'U', MOD_SHIFT, 0x00DC, L"Alt+Shift+U" },  /* Ü */
+    { CA,      'S', OZ_EKRAN,  IS_EKRAN,    0,      L"Ctrl+Alt+S"  },
+    { MOD_ALT, 'C', OZ_TURKCE, IS_KARAKTER, 0x00E7, L"Alt+C"       },  /* ç */
+    { AS,      'C', OZ_TURKCE, IS_KARAKTER, 0x00C7, L"Alt+Shift+C" },  /* Ç */
+    { MOD_ALT, 'G', OZ_TURKCE, IS_KARAKTER, 0x011F, L"Alt+G"       },  /* ğ */
+    { AS,      'G', OZ_TURKCE, IS_KARAKTER, 0x011E, L"Alt+Shift+G" },  /* Ğ */
+    { MOD_ALT, 'I', OZ_TURKCE, IS_KARAKTER, 0x0131, L"Alt+I"       },  /* ı */
+    { AS,      'I', OZ_TURKCE, IS_KARAKTER, 0x0130, L"Alt+Shift+I" },  /* İ */
+    { MOD_ALT, 'O', OZ_TURKCE, IS_KARAKTER, 0x00F6, L"Alt+O"       },  /* ö */
+    { AS,      'O', OZ_TURKCE, IS_KARAKTER, 0x00D6, L"Alt+Shift+O" },  /* Ö */
+    { MOD_ALT, 'S', OZ_TURKCE, IS_KARAKTER, 0x015F, L"Alt+S"       },  /* ş */
+    { AS,      'S', OZ_TURKCE, IS_KARAKTER, 0x015E, L"Alt+Shift+S" },  /* Ş */
+    { MOD_ALT, 'U', OZ_TURKCE, IS_KARAKTER, 0x00FC, L"Alt+U"       },  /* ü */
+    { AS,      'U', OZ_TURKCE, IS_KARAKTER, 0x00DC, L"Alt+Shift+U" },  /* Ü */
 };
+#undef CA
+#undef AS
 #define KISAYOL_SAYISI ((int)(sizeof(g_kisayollar) / sizeof(g_kisayollar[0])))
 
 /* ============================================================================
@@ -138,7 +181,8 @@ static HICON g_ikon;
 static BOOL  g_ikonBizim;                    /* ikonu biz mi oluşturduk?        */
 static UINT  g_taskbarCreated;               /* Gezgin yeniden başlayınca gelir */
 static BOOL  g_kayitli[KISAYOL_SAYISI];      /* hangi kısayol kaydedilebildi    */
-static BOOL  g_ekranKayitli;                 /* Ctrl+Alt+S kaydedilebildi mi    */
+static BOOL  g_ozellikAcik[OZ_SAYISI];       /* kontrol panelindeki açık/kapalı */
+static BOOL  g_cerceveAcik;                  /* tutturulan pencereye kırmızı çerçeve */
 static BOOL  g_balonBekliyor;                /* hata balonu henüz gösterilmedi  */
 static WCHAR g_balonMetni[256];
 static BOOL  g_yolGecerli;                   /* exe yolu okunabildi mi          */
@@ -352,48 +396,133 @@ static void TepsiSimgesiSil(void)
  * olur; program çökmez, diğerleri çalışmaya devam eder ve başarısız olanların
  * adları tek bir balon bildirimi için toplanır.
  * ========================================================================== */
-static void KisayollariKaydet(void)
+/* Taşma güvenli metin ekleme: hedefin kapasitesini (karakter) asla aşmaz. */
+static void MetinEkle(WCHAR *hedef, int kapasite, const WCHAR *ek)
 {
-    int  i;
-    BOOL hataVar = FALSE;
-
-    lstrcpyW(g_balonMetni, L"Başka bir program kullandığı için kaydedilemedi: ");
-
-    for (i = 0; i < KISAYOL_SAYISI; ++i) {
-        g_kayitli[i] = RegisterHotKey(g_pencere, i + 1,
-                                      MOD_ALT | MOD_NOREPEAT | g_kisayollar[i].ekDegistirici,
-                                      g_kisayollar[i].tus);
-        if (!g_kayitli[i]) {
-            if (hataVar) lstrcatW(g_balonMetni, L", ");
-            lstrcatW(g_balonMetni, g_kisayollar[i].ad);   /* en fazla ~230 karakter */
-            hataVar = TRUE;
-        }
-    }
-
-    /* Ekran görüntüsü kısayolu: Ctrl+Alt+S */
-    g_ekranKayitli = RegisterHotKey(g_pencere, EKRAN_KISAYOL_ID,
-                                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'S');
-    if (!g_ekranKayitli) {
-        if (hataVar) lstrcatW(g_balonMetni, L", ");
-        lstrcatW(g_balonMetni, L"Ctrl+Alt+S");
-        hataVar = TRUE;
-    }
-    g_balonBekliyor = hataVar;
+    int dolu = lstrlenW(hedef);
+    if (dolu < kapasite - 1)
+        lstrcpynW(hedef + dolu, ek, kapasite - dolu);
 }
 
-static void KisayollariSil(void)
+/* Bir özelliğin kısayollarını kaydeder. Kaydedilemeyenlerin adları
+ * (hataListesi NULL değilse) listeye eklenir. Kaç tanesinin başarısız
+ * olduğunu döndürür. */
+static int OzellikKisayollariniKaydet(int oz, WCHAR *hataListesi, int kapasite)
+{
+    int i, hata = 0;
+    for (i = 0; i < KISAYOL_SAYISI; ++i) {
+        if (g_kisayollar[i].ozellik != oz || g_kayitli[i]) continue;
+        g_kayitli[i] = RegisterHotKey(g_pencere, i + 1,
+                                      g_kisayollar[i].degistirici | MOD_NOREPEAT,
+                                      g_kisayollar[i].tus);
+        if (!g_kayitli[i]) {
+            if (hataListesi) {
+                if (hataListesi[0]) MetinEkle(hataListesi, kapasite, L", ");
+                MetinEkle(hataListesi, kapasite, g_kisayollar[i].ad);
+            }
+            ++hata;
+        }
+    }
+    return hata;
+}
+
+static void OzellikKisayollariniSil(int oz)
 {
     int i;
-    if (g_ekranKayitli) {
-        UnregisterHotKey(g_pencere, EKRAN_KISAYOL_ID);
-        g_ekranKayitli = FALSE;
-    }
     for (i = 0; i < KISAYOL_SAYISI; ++i) {
-        if (g_kayitli[i]) {
+        if (g_kisayollar[i].ozellik == oz && g_kayitli[i]) {
             UnregisterHotKey(g_pencere, i + 1);
             g_kayitli[i] = FALSE;
         }
     }
+}
+
+/* Açık bir özelliğin kısayollarından en az biri başka programda mı? */
+static BOOL OzellikteCakismaVar(int oz)
+{
+    int i;
+    if (!g_ozellikAcik[oz]) return FALSE;
+    for (i = 0; i < KISAYOL_SAYISI; ++i)
+        if (g_kisayollar[i].ozellik == oz && !g_kayitli[i]) return TRUE;
+    return FALSE;
+}
+
+/* Başlangıçta: açık olan bütün özelliklerin kısayollarını kaydet,
+ * kaydedilemeyenleri tek bir balon bildirimi için topla. */
+static void KisayollariKaydet(void)
+{
+    static WCHAR liste[200];
+    int oz, hata = 0;
+
+    liste[0] = L'\0';
+    for (oz = 0; oz < OZ_SAYISI; ++oz)
+        if (g_ozellikAcik[oz])
+            hata += OzellikKisayollariniKaydet(oz, liste, ARRAYSIZE(liste));
+
+    lstrcpyW(g_balonMetni, L"Başka bir program kullandığı için kaydedilemedi: ");
+    MetinEkle(g_balonMetni, ARRAYSIZE(g_balonMetni), liste);
+    g_balonBekliyor = (hata > 0);
+}
+
+static void KisayollariSil(void)
+{
+    int oz;
+    for (oz = 0; oz < OZ_SAYISI; ++oz)
+        OzellikKisayollariniSil(oz);
+}
+
+/* ----------------------------------------------------------------------------
+ * AYARLAR (HKCU\Software\TR-MEG)
+ * Yalnızca açık/kapalı bilgileri DWORD olarak tutulur. Değer yoksa
+ * varsayılan "açık"tır; kullanıcı bir ayarı değiştirmedikçe anahtar
+ * oluşturulmaz bile.
+ * -------------------------------------------------------------------------- */
+static DWORD AyarOku(const WCHAR *ad, DWORD varsayilan)
+{
+    HKEY  k;
+    DWORD deger, boyut = sizeof(deger), tur = 0, sonuc = varsayilan;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, AYAR_ANAHTARI, 0, KEY_QUERY_VALUE, &k) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(k, ad, NULL, &tur, (BYTE *)&deger, &boyut) == ERROR_SUCCESS
+            && tur == REG_DWORD)
+            sonuc = deger;
+        RegCloseKey(k);
+    }
+    return sonuc;
+}
+
+static void AyarYaz(const WCHAR *ad, DWORD deger)
+{
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, AYAR_ANAHTARI, 0, NULL, 0,
+                        KEY_SET_VALUE, NULL, &k, NULL) == ERROR_SUCCESS) {
+        RegSetValueExW(k, ad, 0, REG_DWORD, (const BYTE *)&deger, sizeof(deger));
+        RegCloseKey(k);
+    }
+}
+
+static void AyarlariYukle(void)
+{
+    int oz;
+    for (oz = 0; oz < OZ_SAYISI; ++oz)
+        g_ozellikAcik[oz] = AyarOku(g_ozellikler[oz].ayar, 1) != 0;
+    g_cerceveAcik = AyarOku(L"KirmiziCerceve", 1) != 0;
+}
+
+static void OzellikKapanirken(int oz);   /* özelliğe özgü temizlik (aşağıda) */
+
+/* Kontrol panelinden bir özelliği aç/kapat: kısayollarını kaydet ya da sil,
+ * seçimi sakla. Kaydedilemeyen kısayol olursa panel bunu gösterir. */
+static void OzellikAyarla(int oz, BOOL acik)
+{
+    if (oz < 0 || oz >= OZ_SAYISI || g_ozellikAcik[oz] == acik) return;
+    g_ozellikAcik[oz] = acik;
+    if (acik) {
+        OzellikKisayollariniKaydet(oz, NULL, 0);
+    } else {
+        OzellikKisayollariniSil(oz);
+        OzellikKapanirken(oz);
+    }
+    AyarYaz(g_ozellikler[oz].ayar, acik ? 1 : 0);
 }
 
 /* ============================================================================
@@ -868,6 +997,23 @@ static void EkranGoruntusuBaslat(void)
 }
 
 /* ============================================================================
+ * KISAYOL YÖNLENDİRME VE ÖZELLİK TEMİZLİĞİ
+ * ========================================================================== */
+static void KisayolCalistir(const KISAYOL *k)
+{
+    switch (k->islem) {
+    case IS_KARAKTER: KarakterGonder(k->karakter); break;
+    case IS_EKRAN:    EkranGoruntusuBaslat();      break;
+    }
+}
+
+/* Bir özellik panelden kapatılınca, o özelliğin bıraktığı izleri temizler. */
+static void OzellikKapanirken(int oz)
+{
+    (void)oz;
+}
+
+/* ============================================================================
  * 12) GİZLİ PENCERENİN MESAJ İŞLEYİCİSİ
  * ----------------------------------------------------------------------------
  * Pencere hiç gösterilmez; yalnızca mesaj almak için vardır. HWND_MESSAGE
@@ -885,11 +1031,9 @@ static LRESULT CALLBACK PencereIslevi(HWND h, UINT msg, WPARAM w, LPARAM l)
     switch (msg) {
     case WM_HOTKEY: {
         /* Windows bize yalnızca kısayol kimliğini söyler; başka tuş görmeyiz. */
-        int id = (int)w;
-        if (id == EKRAN_KISAYOL_ID)
-            EkranGoruntusuBaslat();
-        else if (id >= 1 && id <= KISAYOL_SAYISI)
-            KarakterGonder(g_kisayollar[id - 1].karakter);
+        int i = (int)w - 1;
+        if (i >= 0 && i < KISAYOL_SAYISI && g_ozellikAcik[g_kisayollar[i].ozellik])
+            KisayolCalistir(&g_kisayollar[i]);
         return 0;
     }
 
@@ -994,14 +1138,20 @@ static int AnaProgram(void)
     if (!g_ikon) g_ikon = LoadIconW(NULL, IDI_APPLICATION);
 
     EskiBaslangicKaydiniTasi();
+    AyarlariYukle();
     KisayollariKaydet();
     TepsiSimgesiEkle();
     BellekKirp();
 
     /* Mesaj döngüsü: GetMessage mesaj gelene kadar iş parçacığını uyutur.
      * Zamanlayıcı ya da yoklama yok; boşta CPU kullanımı %0. */
-    while (GetMessageW(&msg, NULL, 0, 0) > 0)
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        /* TranslateMessage: yalnızca KENDİ pencerelerimize (arama kutusu,
+         * kontrol paneli) gelen tuşları karaktere çevirir. Diğer
+         * programların tuşları bu kuyruğa hiç gelmez. */
+        TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
 
     CloseHandle(mutex);
     return 0;

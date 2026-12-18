@@ -29,7 +29,7 @@
  *     gelene kadar iş parçacığını uyutur, boşta CPU %0'dır.
  *
  * Derleme (x64 Native Tools Command Prompt for VS):
- *   cl /nologo /utf-8 /O1 /GS- /W4 /Zl TR-MEG.c /link /SUBSYSTEM:WINDOWS /ENTRY:Giris /NODEFAULTLIB /MANIFEST:EMBED kernel32.lib user32.lib gdi32.lib shell32.lib advapi32.lib
+ *   cl /nologo /utf-8 /O1 /GS- /W4 /Zl TR-MEG.c /link /SUBSYSTEM:WINDOWS /ENTRY:Giris /NODEFAULTLIB /MANIFEST:EMBED kernel32.lib user32.lib gdi32.lib shell32.lib advapi32.lib dwmapi.lib
  * ----------------------------------------------------------------------------
  */
 
@@ -43,7 +43,16 @@
 
 #include <windows.h>
 #include <shellapi.h>
+#include <dwmapi.h>
 #include <intrin.h>
+
+/* Eski SDK'larda tanımlı olmayabilecek DWM sabitleri (Windows 11, 22000+). */
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR  34
+#endif
+#ifndef DWMWA_COLOR_DEFAULT
+#define DWMWA_COLOR_DEFAULT 0xFFFFFFFF
+#endif
 
 /* ============================================================================
  * 1) CRT'SİZ ÇALIŞMA İÇİN GEREKEN İKİ YARDIMCI
@@ -165,6 +174,8 @@ static const KISAYOL g_kisayollar[] = {
     { AS,      'S', OZ_TURKCE, IS_KARAKTER, 0x015E, L"Alt+Shift+S" },  /* Ş */
     { MOD_ALT, 'U', OZ_TURKCE, IS_KARAKTER, 0x00FC, L"Alt+U"       },  /* ü */
     { AS,      'U', OZ_TURKCE, IS_KARAKTER, 0x00DC, L"Alt+Shift+U" },  /* Ü */
+    { CA,      'T', OZ_TUTTUR, IS_TUTTUR,   0,      L"Ctrl+Alt+T"  },
+    { CA,      'G', OZ_GOZAT,  IS_GOZAT,    0,      L"Ctrl+Alt+G"  },
 };
 #undef CA
 #undef AS
@@ -186,6 +197,19 @@ static BOOL  g_cerceveAcik;                  /* tutturulan pencereye kırmızı 
 static BOOL  g_balonBekliyor;                /* hata balonu henüz gösterilmedi  */
 static WCHAR g_balonMetni[256];
 static BOOL  g_yolGecerli;                   /* exe yolu okunabildi mi          */
+
+/* Tutturulmuş pencereler: yalnızca pencere tanıtıcısı (HWND) tutulur;
+ * pencerenin içeriği, başlığı ya da sahibi saklanmaz. */
+#define TUTTURMA_EN_FAZLA   16
+typedef struct {
+    HWND pencere;
+    BOOL zatenUstteydi;      /* biz tutturmadan önce de "hep üstte" miydi? */
+} TUTTURULAN;
+static TUTTURULAN g_tutturulan[TUTTURMA_EN_FAZLA];
+static int        g_tutturulanSayisi;
+static BOOL       g_gozAtAcik;               /* tutturulanlar şu an geçici olarak aşağıda mı */
+
+static void MetinEkle(WCHAR *hedef, int kapasite, const WCHAR *ek);   /* bölüm 8 */
 static WCHAR g_runDegeri[MAX_PATH * 2 + 4];  /* "C:\...\TR-MEG.exe"             */
 
 /* ============================================================================
@@ -357,6 +381,30 @@ static void BalonGoster(const WCHAR *baslik, const WCHAR *metin, DWORD tur)
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+/* Fare simgenin üstüne gelince görünen ipucu: o anki durumu özetler. */
+static void IpucuMetni(WCHAR *hedef, int kapasite)
+{
+    WCHAR sayi[64];
+    lstrcpynW(hedef, L"TR-MEG\nEkran görüntüsü: Ctrl+Alt+S\nTuttur: Ctrl+Alt+T", kapasite);
+    if (g_tutturulanSayisi > 0) {
+        wsprintfW(sayi, L"\nTutturulmuş pencere: %d%s", g_tutturulanSayisi,
+                  g_gozAtAcik ? L" (göz at açık)" : L"");
+        MetinEkle(hedef, kapasite, sayi);
+    }
+}
+
+static void TepsiIpucuGuncelle(void)
+{
+    NOTIFYICONDATAW nid;
+    memset(&nid, 0, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd   = g_pencere;
+    nid.uID    = TEPSI_ID;
+    nid.uFlags = NIF_TIP;
+    IpucuMetni(nid.szTip, ARRAYSIZE(nid.szTip));
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
 /* Simgeyi tepsiye ekler. Windows açılırken görev çubuğu henüz hazır
  * değilse başarısız olabilir; o zaman "TaskbarCreated" gelince yeniden
  * denenir. Bekleyen hata balonu, simge ilk kez eklenince bir kez gösterilir. */
@@ -370,7 +418,7 @@ static void TepsiSimgesiEkle(void)
     nid.uFlags           = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TEPSI;
     nid.hIcon            = g_ikon;
-    lstrcpynW(nid.szTip, L"TR-MEG — Ekran görüntüsü: Ctrl+Alt+S  |  Türkçe: Alt + C G I O S U", ARRAYSIZE(nid.szTip));
+    IpucuMetni(nid.szTip, ARRAYSIZE(nid.szTip));
 
     if (Shell_NotifyIconW(NIM_ADD, &nid) && g_balonBekliyor) {
         g_balonBekliyor = FALSE;
@@ -997,6 +1045,213 @@ static void EkranGoruntusuBaslat(void)
 }
 
 /* ============================================================================
+ * 12) PENCERE TUTTURMA (Ctrl+Alt+T) VE GÖZ AT (Ctrl+Alt+G)
+ * ----------------------------------------------------------------------------
+ * TUTTUR: Öndeki pencereyi "hep üstte" yapar (SetWindowPos + HWND_TOPMOST).
+ *   Aynı kısayol tekrar basılınca bırakır. Tutturulan pencerenin kenarlığı
+ *   kırmızıya boyanır: bunu Windows'un pencere yöneticisi (DWM) çizer ve
+ *   pencere taşınınca kendiliğinden onunla gider; bizim hiçbir şeyi izlememiz
+ *   gerekmez. (Windows 11'de görünür; Windows 10'da kenarlık rengi
+ *   desteklenmez, pencere yine tutturulur.) Geri bildirim olarak pencere
+ *   ve görev çubuğu düğmesi kısaca yanıp söner; bu zamanlamayı Windows yapar.
+ *
+ * GÖZ AT: Tutturulmuş pencereleri geçici olarak en alta indirir; alttaki
+ *   pencerelerle rahatça çalışılır. Tekrar basılınca hepsi yine hep üstte
+ *   olarak geri gelir.
+ *
+ * GÜVENLİK / TEMİZLİK
+ *   - Yalnızca pencere tanıtıcısı (HWND) tutulur; içerik okunmaz.
+ *   - Program kapanırken ya da özellik panelden kapatılırken tutturulan
+ *     bütün pencereler bırakılır ve kenarlık rengi varsayılana döner.
+ *   - Kapanmış pencereler listeden yalnızca bir işlem yapılırken ayıklanır;
+ *     arka planda yoklama yoktur.
+ *   - Kendisi zaten "hep üstte" olan bir pencerenin (ör. Görev Yöneticisi)
+ *     bu ayarına bırakırken dokunulmaz.
+ *   - Yönetici olarak çalışan pencerelere Windows güvenliği gereği
+ *     erişilemeyebilir; o durumda kullanıcıya bildirilir.
+ * ========================================================================== */
+#define CERCEVE_RENGI  RGB(232, 17, 35)
+#define SWP_SADECE_SIRA (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
+/* Toplu işlemlerde (bırak, göz at, çıkış) isteği karşı pencereye gönderip
+ * BEKLEMEYİZ: o program donmuşsa TR-MEG de donmasın. */
+#define SWP_BEKLEMEDEN  (SWP_SADECE_SIRA | SWP_ASYNCWINDOWPOS)
+
+static BOOL UstteMi(HWND h)
+{
+    return (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+}
+
+/* TR-MEG'in kendi pencerelerinden biri mi? */
+static BOOL BizimPencereMi(HWND h)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+/* Masaüstü, görev çubuğu gibi kabuk pencereleri tutturulmaz. */
+static BOOL KabukPenceresiMi(HWND h)
+{
+    WCHAR sinif[64];
+    if (h == GetShellWindow() || h == GetDesktopWindow()) return TRUE;
+    if (!GetClassNameW(h, sinif, ARRAYSIZE(sinif))) return TRUE;
+    return lstrcmpW(sinif, L"Shell_TrayWnd") == 0
+        || lstrcmpW(sinif, L"Shell_SecondaryTrayWnd") == 0
+        || lstrcmpW(sinif, L"Progman") == 0
+        || lstrcmpW(sinif, L"WorkerW") == 0;
+}
+
+/* Kenarlığı kırmızı yap ya da varsayılana döndür. */
+static void CerceveAyarla(HWND h, BOOL kirmizi)
+{
+    COLORREF renk = (kirmizi && g_cerceveAcik) ? CERCEVE_RENGI : DWMWA_COLOR_DEFAULT;
+    DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &renk, sizeof(renk));
+}
+
+static void YanipSondur(HWND h, UINT kez)
+{
+    FLASHWINFO f;
+    memset(&f, 0, sizeof(f));
+    f.cbSize  = sizeof(f);
+    f.hwnd    = h;
+    f.dwFlags = FLASHW_ALL;
+    f.uCount  = kez;
+    FlashWindowEx(&f);
+}
+
+/* Kapanmış pencereleri listeden çıkar. */
+static void TutturulanlariAyikla(void)
+{
+    int i, j = 0;
+    for (i = 0; i < g_tutturulanSayisi; ++i)
+        if (IsWindow(g_tutturulan[i].pencere))
+            g_tutturulan[j++] = g_tutturulan[i];
+    g_tutturulanSayisi = j;
+    if (j == 0) g_gozAtAcik = FALSE;
+}
+
+static int TutturulanBul(HWND h)
+{
+    int i;
+    for (i = 0; i < g_tutturulanSayisi; ++i)
+        if (g_tutturulan[i].pencere == h) return i;
+    return -1;
+}
+
+static void GozAtKapat(void);
+
+static void PencereyiTuttur(HWND h)
+{
+    BOOL zatenUstte;
+
+    if (g_tutturulanSayisi >= TUTTURMA_EN_FAZLA) {
+        BalonGoster(UYGULAMA_ADI, L"En fazla 16 pencere tutturulabilir.", NIIF_WARNING);
+        return;
+    }
+    if (g_gozAtAcik) GozAtKapat();           /* önce hepsini geri getir */
+
+    zatenUstte = UstteMi(h);
+    SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_SADECE_SIRA);
+    if (!UstteMi(h)) {
+        BalonGoster(UYGULAMA_ADI,
+                    L"Bu pencere tutturulamadı. Yönetici olarak çalışıyor olabilir.",
+                    NIIF_WARNING);
+        return;
+    }
+    g_tutturulan[g_tutturulanSayisi].pencere       = h;
+    g_tutturulan[g_tutturulanSayisi].zatenUstteydi = zatenUstte;
+    ++g_tutturulanSayisi;
+    CerceveAyarla(h, TRUE);
+    YanipSondur(h, 2);
+}
+
+static void PencereyiBirak(int i)
+{
+    HWND h;
+    if (i < 0 || i >= g_tutturulanSayisi) return;
+    h = g_tutturulan[i].pencere;
+    if (IsWindow(h)) {
+        if (!g_tutturulan[i].zatenUstteydi)
+            SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_BEKLEMEDEN);
+        CerceveAyarla(h, FALSE);
+    }
+    for (; i < g_tutturulanSayisi - 1; ++i)
+        g_tutturulan[i] = g_tutturulan[i + 1];
+    --g_tutturulanSayisi;
+    if (g_tutturulanSayisi == 0) g_gozAtAcik = FALSE;
+}
+
+static void TumunuBirak(void)
+{
+    while (g_tutturulanSayisi > 0)
+        PencereyiBirak(g_tutturulanSayisi - 1);
+    g_gozAtAcik = FALSE;
+    TepsiIpucuGuncelle();
+}
+
+/* Ctrl+Alt+T: öndeki pencereyi tuttur; zaten tutturulmuşsa bırak. */
+static void TutturDegistir(void)
+{
+    HWND h = GetForegroundWindow();
+    int  i;
+
+    TutturulanlariAyikla();
+    if (!h || !IsWindowVisible(h) || BizimPencereMi(h) || KabukPenceresiMi(h)) return;
+
+    i = TutturulanBul(h);
+    if (i >= 0) {
+        PencereyiBirak(i);
+        YanipSondur(h, 1);
+    } else {
+        PencereyiTuttur(h);
+    }
+    TepsiIpucuGuncelle();
+}
+
+/* Göz at'ı kapat: tutturulanları yeniden hep üstte yap. */
+static void GozAtKapat(void)
+{
+    int i;
+    for (i = 0; i < g_tutturulanSayisi; ++i)
+        SetWindowPos(g_tutturulan[i].pencere, HWND_TOPMOST, 0, 0, 0, 0, SWP_BEKLEMEDEN);
+    g_gozAtAcik = FALSE;
+}
+
+/* Ctrl+Alt+G: tutturulanları geçici olarak en alta indir / geri getir. */
+static void GozAtDegistir(void)
+{
+    int i;
+
+    TutturulanlariAyikla();
+    if (g_tutturulanSayisi == 0) {
+        BalonGoster(UYGULAMA_ADI, L"Tutturulmuş pencere yok. Önce Ctrl+Alt+T ile bir pencere tutturun.", NIIF_INFO);
+        return;
+    }
+    if (g_gozAtAcik) {
+        GozAtKapat();
+    } else {
+        for (i = 0; i < g_tutturulanSayisi; ++i) {
+            HWND h = g_tutturulan[i].pencere;
+            SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_BEKLEMEDEN);
+            SetWindowPos(h, HWND_BOTTOM,    0, 0, 0, 0, SWP_BEKLEMEDEN);
+        }
+        g_gozAtAcik = TRUE;
+    }
+    TepsiIpucuGuncelle();
+}
+
+/* Panelden "kırmızı çerçeve" ayarı değişince tutturulanlara uygula. */
+static void CerceveAyariniUygula(BOOL acik)
+{
+    int i;
+    g_cerceveAcik = acik;
+    AyarYaz(L"KirmiziCerceve", acik ? 1 : 0);
+    TutturulanlariAyikla();
+    for (i = 0; i < g_tutturulanSayisi; ++i)
+        CerceveAyarla(g_tutturulan[i].pencere, TRUE);
+}
+
+/* ============================================================================
  * KISAYOL YÖNLENDİRME VE ÖZELLİK TEMİZLİĞİ
  * ========================================================================== */
 static void KisayolCalistir(const KISAYOL *k)
@@ -1004,17 +1259,24 @@ static void KisayolCalistir(const KISAYOL *k)
     switch (k->islem) {
     case IS_KARAKTER: KarakterGonder(k->karakter); break;
     case IS_EKRAN:    EkranGoruntusuBaslat();      break;
+    case IS_TUTTUR:   TutturDegistir();            break;
+    case IS_GOZAT:    GozAtDegistir();             break;
     }
 }
 
 /* Bir özellik panelden kapatılınca, o özelliğin bıraktığı izleri temizler. */
 static void OzellikKapanirken(int oz)
 {
-    (void)oz;
+    if (oz == OZ_TUTTUR) {
+        TumunuBirak();
+    } else if (oz == OZ_GOZAT && g_gozAtAcik) {
+        GozAtKapat();
+        TepsiIpucuGuncelle();
+    }
 }
 
 /* ============================================================================
- * 12) GİZLİ PENCERENİN MESAJ İŞLEYİCİSİ
+ * 13) GİZLİ PENCERENİN MESAJ İŞLEYİCİSİ
  * ----------------------------------------------------------------------------
  * Pencere hiç gösterilmez; yalnızca mesaj almak için vardır. HWND_MESSAGE
  * yerine gizli bir üst düzey pencere kullanılmasının nedeni: Gezgin
@@ -1051,8 +1313,10 @@ static LRESULT CALLBACK PencereIslevi(HWND h, UINT msg, WPARAM w, LPARAM l)
         return 0;
 
     case WM_DESTROY:
-        /* Çıkış temizliği: açık seçim ekranı, kısayol kayıtları, tepsi simgesi. */
+        /* Çıkış temizliği: açık seçim ekranı, tutturulan pencereler,
+         * kısayol kayıtları, tepsi simgesi. */
         SecimKapat();
+        TumunuBirak();
         KisayollariSil();
         TepsiSimgesiSil();
         if (g_ikonBizim && g_ikon) DestroyIcon(g_ikon);
@@ -1064,7 +1328,7 @@ static LRESULT CALLBACK PencereIslevi(HWND h, UINT msg, WPARAM w, LPARAM l)
 }
 
 /* ============================================================================
- * 13) ANA AKIŞ
+ * 14) ANA AKIŞ
  * ========================================================================== */
 
 /* Monitör başına DPI farkındalığı (Per-Monitor V2). Farklı ölçekli

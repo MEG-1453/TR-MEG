@@ -17,7 +17,7 @@ if not exist "%VCVARS%" (echo vcvars64.bat bulunamadi & exit /b 1)
 call "%VCVARS%" >nul 2>nul
 
 :derle
-cl /nologo /utf-8 /O1 /GS- /W4 /Zl TR-MEG.c /link /SUBSYSTEM:WINDOWS /ENTRY:Giris /NODEFAULTLIB /MANIFEST:EMBED kernel32.lib user32.lib gdi32.lib shell32.lib advapi32.lib
+cl /nologo /utf-8 /O1 /GS- /W4 /Zl TR-MEG.c /link /SUBSYSTEM:WINDOWS /ENTRY:Giris /NODEFAULTLIB /MANIFEST:EMBED kernel32.lib user32.lib gdi32.lib shell32.lib advapi32.lib dwmapi.lib
 if errorlevel 1 exit /b 1
 del /q TR-MEG.obj 2>nul
 echo.

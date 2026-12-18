@@ -101,6 +101,10 @@ void * __cdecl memcpy(void *hedef, const void *kaynak, size_t adet)
 #define SECIM_SINIFI        L"TR-MEG_EkranSecimi"
 #define DEGISTIRICI_SINIFI  L"TR-MEG_PencereDegistirici"
 #define WM_DEG_GEC          (WM_APP + 3)   /* değiştirici: seçili pencereye geç     */
+#define PANEL_SINIFI        L"TR-MEG_KontrolPaneli"
+#define SURUM               L"1.2.0"
+#define KMT_PANEL           102            /* menü: Kontrol paneli                  */
+#define KMT_TUMUNU_BIRAK    103            /* menü: Tümünü bırak                    */
 
 /* Kullanıcının açıp kapattığı özellik ayarları burada DWORD olarak durur.
  * Yalnızca kullanıcı bir ayarı değiştirdiğinde yazılır; kullanım verisi değildir. */
@@ -148,7 +152,7 @@ static const OZELLIK_BILGI g_ozellikler[OZ_SAYISI] = {
     { L"Pencereyi tuttur / bırak (hep üstte)",        L"Ctrl+Alt+T",        L"Tuttur"             },
     { L"Göz at (tutturulanları geçici indir)",        L"Ctrl+Alt+G",        L"GozAt"              },
     { L"Pencere değiştirici (listeden seç)",          L"Ctrl+Alt+W",        L"PencereDegistirici" },
-    { L"Sırayla geçiş (alttaki pencereye)",           L"Ctrl+Alt+↓ / ↑",    L"SiraylaGecis"       },
+    { L"Sırayla geçiş (alttaki pencereye)",           L"Ctrl+Alt+Aşağı/Yukarı", L"SiraylaGecis"   },
 };
 
 typedef struct {
@@ -214,7 +218,10 @@ static TUTTURULAN g_tutturulan[TUTTURMA_EN_FAZLA];
 static int        g_tutturulanSayisi;
 static BOOL       g_gozAtAcik;               /* tutturulanlar şu an geçici olarak aşağıda mı */
 
-static void MetinEkle(WCHAR *hedef, int kapasite, const WCHAR *ek);   /* bölüm 8 */
+static void MetinEkle(WCHAR *hedef, int kapasite, const WCHAR *ek);   /* bölüm 8  */
+static void PanelYenile(void);                                        /* bölüm 15 */
+static void PanelAc(void);                                            /* bölüm 15 */
+static void TumunuBirak(void);                                        /* bölüm 12 */
 static WCHAR g_runDegeri[MAX_PATH * 2 + 4];  /* "C:\...\TR-MEG.exe"             */
 
 /* ============================================================================
@@ -390,7 +397,7 @@ static void BalonGoster(const WCHAR *baslik, const WCHAR *metin, DWORD tur)
 static void IpucuMetni(WCHAR *hedef, int kapasite)
 {
     WCHAR sayi[64];
-    lstrcpynW(hedef, L"TR-MEG\nEkran görüntüsü: Ctrl+Alt+S\nTuttur: Ctrl+Alt+T", kapasite);
+    lstrcpynW(hedef, L"TR-MEG  (sol tık: kontrol paneli)\nEkran görüntüsü: Ctrl+Alt+S\nTuttur: Ctrl+Alt+T", kapasite);
     if (g_tutturulanSayisi > 0) {
         wsprintfW(sayi, L"\nTutturulmuş pencere: %d%s", g_tutturulanSayisi,
                   g_gozAtAcik ? L" (göz at açık)" : L"");
@@ -408,6 +415,7 @@ static void TepsiIpucuGuncelle(void)
     nid.uFlags = NIF_TIP;
     IpucuMetni(nid.szTip, ARRAYSIZE(nid.szTip));
     Shell_NotifyIconW(NIM_MODIFY, &nid);
+    PanelYenile();                       /* panel açıksa tutturulanlar listesi de güncellensin */
 }
 
 /* Simgeyi tepsiye ekler. Windows açılırken görev çubuğu henüz hazır
@@ -710,6 +718,11 @@ static void MenuGoster(void)
     if (!menu) return;
 
     acik = OtomatikBaslatmaAcikMi();
+    AppendMenuW(menu, MF_STRING, KMT_PANEL, L"Kontrol paneli");
+    SetMenuDefaultItem(menu, KMT_PANEL, FALSE);          /* kalın: sol tık da bunu açar */
+    if (g_tutturulanSayisi > 0)
+        AppendMenuW(menu, MF_STRING, KMT_TUMUNU_BIRAK, L"Tutturulanların tümünü bırak");
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING | (acik ? MF_CHECKED : MF_UNCHECKED)
                       | (g_yolGecerli ? 0 : MF_GRAYED),
                 KMT_BASLANGIC, L"Windows açılınca başlat");
@@ -724,7 +737,11 @@ static void MenuGoster(void)
     PostMessageW(g_pencere, WM_NULL, 0, 0);
     DestroyMenu(menu);
 
-    if (secim == KMT_BASLANGIC)
+    if (secim == KMT_PANEL)
+        PanelAc();
+    else if (secim == KMT_TUMUNU_BIRAK)
+        TumunuBirak();
+    else if (secim == KMT_BASLANGIC)
         OtomatikBaslatmaAyarla(!acik);
     else if (secim == KMT_CIKIS)
         DestroyWindow(g_pencere);          /* temizlik WM_DESTROY içinde */
@@ -1555,7 +1572,7 @@ static void DegistiriciAc(void)
                                  WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS,
                                  ID_LISTE, g_deg.font);
     g_deg.ipucu = DenetimOlustur(g_deg.pencere, 0, L"STATIC",
-                                 L"Yazarak ara   \x00B7   \x2191\x2193 seç   \x00B7   Enter: geç   \x00B7   Esc: kapat",
+                                 L"Yazarak ara   \x00B7   Yukarı/Aşağı: seç   \x00B7   Enter: geç   \x00B7   Esc: kapat",
                                  SS_LEFT, 0, g_deg.font);
     if (!g_deg.arama || !g_deg.liste) { DegistiriciKapat(); return; }
     g_deg.eskiAramaIslevi = (WNDPROC)SetWindowLongPtrW(g_deg.arama, GWLP_WNDPROC, (LONG_PTR)AramaIslevi);
@@ -1619,7 +1636,304 @@ static void SiraylaGec(BOOL asagi)
 }
 
 /* ============================================================================
- * 15) KISAYOL YÖNLENDİRME VE ÖZELLİK TEMİZLİĞİ
+ * 15) KONTROL PANELİ
+ * ----------------------------------------------------------------------------
+ * İsteğe bağlı, küçük, klasik (XP tadında) bir ayar penceresi. Açmak için:
+ * tepsi simgesine sol tık, sağ tık menüsünde "Kontrol paneli" ya da
+ * TR-MEG.exe'yi ikinci kez çalıştırmak.
+ *
+ *   - Her özellik bir onay kutusuyla açılıp kapatılır; kapalı özelliğin
+ *     kısayolu Windows'a hiç kaydedilmez. Durum sütunu "Açık", "Kapalı" ya
+ *     da "Başka program kullanıyor" gösterir.
+ *   - Tutturulmuş pencereler listelenir; buradan bırakılabilir, çift tıkla
+ *     öne getirilebilir. (Başlıklar yalnızca panel açıkken okunur.)
+ *   - Genel: kırmızı çerçeve, Windows açılınca başlat.
+ *
+ * Tab ile denetimler arasında gezilir, Boşluk onay kutusunu değiştirir,
+ * Esc paneli kapatır (IsDialogMessage).
+ * ========================================================================== */
+#define ID_OZ          100      /* 100..105: özellik onay kutuları */
+#define ID_KISAYOL     120      /* 120..125: kısayol yazıları      */
+#define ID_DURUM       140      /* 140..145: durum yazıları        */
+#define ID_TLISTE      200
+#define ID_BIRAK       201
+#define ID_TUMUNU      202
+#define ID_CERCEVE     300
+#define ID_BASLANGIC   301
+#define ID_BASLIK      400
+#define ID_ALTBASLIK   401
+#define ID_GIZLILIK    402
+#define ID_SURUM       403
+#define ID_GRUP_OZ     410
+#define ID_GRUP_TUT    411
+#define ID_GRUP_GENEL  412
+
+#define PANEL_STIL     (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX)
+#define PANEL_GENISLIK 680      /* DIP (96 DPI'daki piksel) */
+#define PANEL_YUKSEKLIK 586
+
+static struct {
+    HWND  pencere;
+    HFONT font, kalin;
+    int   durum[OZ_SAYISI];     /* 0 açık, 1 kapalı, 2 çakışma */
+} g_panel;
+
+static void PanelKapat(void)
+{
+    if (g_panel.pencere) {
+        HWND p = g_panel.pencere;
+        g_panel.pencere = NULL;
+        DestroyWindow(p);
+    }
+    if (g_panel.font)  DeleteObject(g_panel.font);
+    if (g_panel.kalin) DeleteObject(g_panel.kalin);
+    memset(&g_panel, 0, sizeof(g_panel));
+    BellekKirp();
+}
+
+/* Paneldeki her şeyi programın o anki durumuna göre günceller. */
+static void PanelYenile(void)
+{
+    static const WCHAR *durumMetni[3] = { L"Açık", L"Kapalı", L"Başka program kullanıyor" };
+    HWND  p = g_panel.pencere, liste, secili;
+    WCHAR satir[220], baslik[180];
+    int   oz, i, seciliSira = -1;
+
+    if (!p) return;
+    for (oz = 0; oz < OZ_SAYISI; ++oz) {
+        CheckDlgButton(p, ID_OZ + oz, g_ozellikAcik[oz] ? BST_CHECKED : BST_UNCHECKED);
+        g_panel.durum[oz] = OzellikteCakismaVar(oz) ? 2 : (g_ozellikAcik[oz] ? 0 : 1);
+        SetDlgItemTextW(p, ID_DURUM + oz, durumMetni[g_panel.durum[oz]]);
+    }
+    CheckDlgButton(p, ID_CERCEVE,   g_cerceveAcik ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(p, ID_BASLANGIC, OtomatikBaslatmaAcikMi() ? BST_CHECKED : BST_UNCHECKED);
+    EnableWindow(GetDlgItem(p, ID_BASLANGIC), g_yolGecerli);
+
+    /* Yenilerken listedeki seçim kaybolmasın: seçili pencereyi hatırla. */
+    liste = GetDlgItem(p, ID_TLISTE);
+    {
+        LRESULT s = SendMessageW(liste, LB_GETCURSEL, 0, 0);
+        LRESULT k = (s == LB_ERR) ? -1 : SendMessageW(liste, LB_GETITEMDATA, (WPARAM)s, 0);
+        secili = (k >= 0 && k < g_tutturulanSayisi) ? g_tutturulan[k].pencere : NULL;
+    }
+    TutturulanlariAyikla();
+    SendMessageW(liste, LB_RESETCONTENT, 0, 0);
+    if (g_tutturulanSayisi == 0) {
+        LRESULT s = SendMessageW(liste, LB_ADDSTRING, 0,
+                                 (LPARAM)L"(Tutturulmuş pencere yok. Bir pencereyi Ctrl+Alt+T ile tutturun.)");
+        SendMessageW(liste, LB_SETITEMDATA, (WPARAM)s, (LPARAM)-1);
+    }
+    for (i = 0; i < g_tutturulanSayisi; ++i) {
+        LRESULT s;
+        GetWindowTextW(g_tutturulan[i].pencere, baslik, ARRAYSIZE(baslik));
+        wsprintfW(satir, L"%s%s", g_gozAtAcik ? L"(göz at) " : L"", baslik[0] ? baslik : L"(başlıksız pencere)");
+        s = SendMessageW(liste, LB_ADDSTRING, 0, (LPARAM)satir);
+        SendMessageW(liste, LB_SETITEMDATA, (WPARAM)s, i);
+        if (g_tutturulan[i].pencere == secili) seciliSira = (int)s;
+    }
+    /* Önceki seçim yoksa ilk tutturulan seçili gelsin; "Bırak" hep bir şeyle çalışsın. */
+    if (g_tutturulanSayisi > 0)
+        SendMessageW(liste, LB_SETCURSEL, (WPARAM)(seciliSira >= 0 ? seciliSira : 0), 0);
+    /* Odaktaki düğme devre dışı kalacaksa odağı listeye ver; yoksa odak
+     * kaybolur ve Tab/Esc çalışmaz. */
+    if (g_tutturulanSayisi == 0 &&
+        (GetFocus() == GetDlgItem(p, ID_BIRAK) || GetFocus() == GetDlgItem(p, ID_TUMUNU)))
+        SetFocus(liste);
+    EnableWindow(GetDlgItem(p, ID_BIRAK),  g_tutturulanSayisi > 0);
+    EnableWindow(GetDlgItem(p, ID_TUMUNU), g_tutturulanSayisi > 0);
+}
+
+/* Denetimleri DPI'ya göre yerleştirir; konum verilmezse panel ekranın
+ * ortasına konur. DPI değişince (başka ölçekli monitöre taşıma) de çağrılır. */
+static void PanelYerlesim(UINT dpi, int x, int y)
+{
+    HWND  p = g_panel.pencere, c;
+    HFONT eskiFont = g_panel.font, eskiKalin = g_panel.kalin;
+    RECT  r;
+    int   oz, gy, m = 12, w = PANEL_GENISLIK;
+
+#define YER(id, X, Y, W, H) MoveWindow(GetDlgItem(p, (id)), Olcek((X), dpi), Olcek((Y), dpi), \
+                                       Olcek((W), dpi), Olcek((H), dpi), FALSE)
+    g_panel.font  = KlasikFont(dpi, 9, FALSE);
+    g_panel.kalin = KlasikFont(dpi, 14, TRUE);
+    for (c = GetWindow(p, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+        SendMessageW(c, WM_SETFONT, (WPARAM)(GetDlgCtrlID(c) == ID_BASLIK ? g_panel.kalin : g_panel.font), FALSE);
+    if (eskiFont)  DeleteObject(eskiFont);
+    if (eskiKalin) DeleteObject(eskiKalin);
+
+    YER(ID_BASLIK,    m, 10, w - 2 * m, 28);
+    YER(ID_ALTBASLIK, m, 40, w - 2 * m, 18);
+
+    gy = 66;                                                   /* Özellikler */
+    YER(ID_GRUP_OZ, m, gy, w - 2 * m, 24 + OZ_SAYISI * 26 + 8);
+    for (oz = 0; oz < OZ_SAYISI; ++oz) {
+        int sy = gy + 22 + oz * 26;
+        YER(ID_OZ + oz,      m + 12,  sy,     290, 22);
+        YER(ID_KISAYOL + oz, m + 310, sy + 3, 150, 18);
+        YER(ID_DURUM + oz,   m + 466, sy + 3, w - 2 * m - 478, 18);
+    }
+
+    gy += 24 + OZ_SAYISI * 26 + 8 + 10;                         /* Tutturulmuş pencereler */
+    YER(ID_GRUP_TUT, m, gy, w - 2 * m, 150);
+    YER(ID_TLISTE,   m + 12, gy + 22, w - 2 * m - 24, 82);
+    YER(ID_BIRAK,    m + 12, gy + 112, 110, 26);
+    YER(ID_TUMUNU,   m + 128, gy + 112, 130, 26);
+
+    gy += 150 + 10;                                            /* Genel */
+    YER(ID_GRUP_GENEL, m, gy, w - 2 * m, 78);
+    YER(ID_CERCEVE,    m + 12, gy + 22, w - 2 * m - 24, 22);
+    YER(ID_BASLANGIC,  m + 12, gy + 46, w - 2 * m - 24, 22);
+
+    gy += 78 + 10;
+    YER(ID_GIZLILIK, m, gy, w - 2 * m, 18);
+    YER(ID_SURUM,    m, gy + 30, 300, 18);
+    YER(IDOK,        w - m - 100, gy + 24, 100, 28);
+#undef YER
+
+    SetRect(&r, 0, 0, Olcek(w, dpi), Olcek(PANEL_YUKSEKLIK, dpi));
+    AdjustWindowRectEx(&r, PANEL_STIL, FALSE, 0);
+    if (x < 0) {                                               /* ekranın ortası */
+        MONITORINFO mi;
+        memset(&mi, 0, sizeof(mi));
+        mi.cbSize = sizeof(mi);
+        GetMonitorInfoW(MonitorFromWindow(p, MONITOR_DEFAULTTOPRIMARY), &mi);
+        x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - (r.right - r.left)) / 2;
+        y = mi.rcWork.top  + (mi.rcWork.bottom - mi.rcWork.top - (r.bottom - r.top)) / 2;
+    }
+    SetWindowPos(p, NULL, x, y, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    InvalidateRect(p, NULL, TRUE);
+}
+
+static LRESULT CALLBACK PanelIslevi(HWND h, UINT msg, WPARAM w, LPARAM l)
+{
+    switch (msg) {
+    case WM_COMMAND: {
+        int  id = LOWORD(w);
+        BOOL isaretli = IsDlgButtonChecked(h, id) == BST_CHECKED;
+        if (id >= ID_OZ && id < ID_OZ + OZ_SAYISI && HIWORD(w) == BN_CLICKED) {
+            OzellikAyarla(id - ID_OZ, isaretli);
+            PanelYenile();
+        } else if (id == ID_CERCEVE && HIWORD(w) == BN_CLICKED) {
+            CerceveAyariniUygula(isaretli);
+        } else if (id == ID_BASLANGIC && HIWORD(w) == BN_CLICKED) {
+            OtomatikBaslatmaAyarla(isaretli);
+            PanelYenile();
+        } else if (id == ID_BIRAK || (id == ID_TLISTE && HIWORD(w) == LBN_DBLCLK)) {
+            HWND    liste = GetDlgItem(h, ID_TLISTE);
+            LRESULT s = SendMessageW(liste, LB_GETCURSEL, 0, 0);
+            LRESULT i = (s == LB_ERR) ? -1 : SendMessageW(liste, LB_GETITEMDATA, (WPARAM)s, 0);
+            if (i >= 0 && i < g_tutturulanSayisi) {
+                if (id == ID_BIRAK) {
+                    PencereyiBirak((int)i);
+                    TepsiIpucuGuncelle();
+                } else {
+                    SetForegroundWindow(g_tutturulan[i].pencere);    /* çift tık: öne getir */
+                }
+            }
+        } else if (id == ID_TUMUNU) {
+            TumunuBirak();
+        } else if (id == IDOK || id == IDCANCEL) {
+            PanelKapat();
+        }
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        int id = GetDlgCtrlID((HWND)l);
+        if (id >= ID_DURUM && id < ID_DURUM + OZ_SAYISI) {
+            static const COLORREF renk[3] = { RGB(0, 128, 0), RGB(128, 128, 128), RGB(200, 0, 0) };
+            SetTextColor((HDC)w, renk[g_panel.durum[id - ID_DURUM]]);
+            SetBkColor((HDC)w, GetSysColor(COLOR_BTNFACE));
+            return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
+        }
+        break;
+    }
+    case WM_ACTIVATE:
+        if (LOWORD(w) != WA_INACTIVE) {
+            HWND odak = GetFocus();
+            PanelYenile();                              /* dışarıda değişen durumu yansıt */
+            if (!odak || !IsChild(h, odak) || !IsWindowEnabled(odak))
+                SetFocus(GetDlgItem(h, ID_OZ));         /* odak hep panelin içinde kalsın */
+            return 0;
+        }
+        break;
+    case WM_DPICHANGED: {
+        const RECT *onerilen = (const RECT *)l;
+        PanelYerlesim(HIWORD(w), onerilen->left, onerilen->top);
+        return 0;
+    }
+    case WM_CLOSE:
+        PanelKapat();
+        return 0;
+    }
+    return DefWindowProcW(h, msg, w, l);
+}
+
+static void PanelAc(void)
+{
+    POINT       imlec;
+    MONITORINFO mi;
+    HWND        p;
+    int         oz;
+
+    if (g_panel.pencere) {
+        ShowWindow(g_panel.pencere, SW_RESTORE);
+        SetForegroundWindow(g_panel.pencere);
+        PanelYenile();
+        return;
+    }
+
+    /* Fare imlecinin bulunduğu ekranda aç. */
+    GetCursorPos(&imlec);
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(MonitorFromPoint(imlec, MONITOR_DEFAULTTOPRIMARY), &mi);
+
+    p = CreateWindowExW(0, PANEL_SINIFI, L"TR-MEG Kontrol Paneli", PANEL_STIL,
+                        mi.rcWork.left, mi.rcWork.top, 100, 100, NULL, NULL,
+                        GetModuleHandleW(NULL), NULL);
+    if (!p) return;
+    g_panel.pencere = p;
+    SendMessageW(p, WM_SETICON, ICON_SMALL, (LPARAM)g_ikon);
+    SendMessageW(p, WM_SETICON, ICON_BIG,   (LPARAM)g_ikon);
+
+    /* Denetimler (sekme sırası = oluşturma sırası). Grup kutuları en sonda
+     * oluşturulur ki içlerindeki denetimlerin altında kalsınlar. */
+    DenetimOlustur(p, 0, L"STATIC", L"TR-MEG", SS_LEFT, ID_BASLIK, NULL);
+    DenetimOlustur(p, 0, L"STATIC",
+                   L"Ekran görüntüsü, Türkçe karakter ve pencere araçları. Her şey bu bilgisayarda kalır.",
+                   SS_LEFT, ID_ALTBASLIK, NULL);
+    for (oz = 0; oz < OZ_SAYISI; ++oz) {
+        DenetimOlustur(p, 0, L"BUTTON", g_ozellikler[oz].ad, BS_AUTOCHECKBOX | WS_TABSTOP, ID_OZ + oz, NULL);
+        DenetimOlustur(p, 0, L"STATIC", g_ozellikler[oz].kisayol, SS_LEFT, ID_KISAYOL + oz, NULL);
+        DenetimOlustur(p, 0, L"STATIC", L"", SS_LEFT, ID_DURUM + oz, NULL);
+    }
+    DenetimOlustur(p, WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+                   WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS,
+                   ID_TLISTE, NULL);
+    DenetimOlustur(p, 0, L"BUTTON", L"Bırak",        BS_PUSHBUTTON | WS_TABSTOP, ID_BIRAK, NULL);
+    DenetimOlustur(p, 0, L"BUTTON", L"Tümünü bırak", BS_PUSHBUTTON | WS_TABSTOP, ID_TUMUNU, NULL);
+    DenetimOlustur(p, 0, L"BUTTON", L"Tutturulan pencerenin kenarlığını kırmızı yap (Windows 11)",
+                   BS_AUTOCHECKBOX | WS_TABSTOP, ID_CERCEVE, NULL);
+    DenetimOlustur(p, 0, L"BUTTON", L"Windows açılınca başlat",
+                   BS_AUTOCHECKBOX | WS_TABSTOP, ID_BASLANGIC, NULL);
+    DenetimOlustur(p, 0, L"STATIC",
+                   L"İnternet bağlantısı yok  \x00B7  Klavye dinlenmez  \x00B7  Kayıt tutulmaz  \x00B7  Görüntüler yalnızca panoya",
+                   SS_LEFT, ID_GIZLILIK, NULL);
+    DenetimOlustur(p, 0, L"STATIC", L"TR-MEG v" SURUM L"  \x00B7  Açık kaynak (MIT)", SS_LEFT, ID_SURUM, NULL);
+    DenetimOlustur(p, 0, L"BUTTON", L"Kapat", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, NULL);
+    DenetimOlustur(p, 0, L"BUTTON", L"Özellikler",             BS_GROUPBOX, ID_GRUP_OZ, NULL);
+    DenetimOlustur(p, 0, L"BUTTON", L"Tutturulmuş pencereler", BS_GROUPBOX, ID_GRUP_TUT, NULL);
+    DenetimOlustur(p, 0, L"BUTTON", L"Genel",                  BS_GROUPBOX, ID_GRUP_GENEL, NULL);
+
+    PanelYerlesim(PencereDpi(p), -1, -1);
+    PanelYenile();
+    ShowWindow(p, SW_SHOW);
+    SetForegroundWindow(p);
+    SetFocus(GetDlgItem(p, ID_OZ));
+}
+
+/* ============================================================================
+ * 16) KISAYOL YÖNLENDİRME VE ÖZELLİK TEMİZLİĞİ
  * ========================================================================== */
 static void KisayolCalistir(const KISAYOL *k)
 {
@@ -1648,7 +1962,7 @@ static void OzellikKapanirken(int oz)
 }
 
 /* ============================================================================
- * 16) GİZLİ PENCERENİN MESAJ İŞLEYİCİSİ
+ * 17) GİZLİ PENCERENİN MESAJ İŞLEYİCİSİ
  * ----------------------------------------------------------------------------
  * Pencere hiç gösterilmez; yalnızca mesaj almak için vardır. HWND_MESSAGE
  * yerine gizli bir üst düzey pencere kullanılmasının nedeni: Gezgin
@@ -1674,10 +1988,13 @@ static LRESULT CALLBACK PencereIslevi(HWND h, UINT msg, WPARAM w, LPARAM l)
     case WM_TEPSI:
         if (LOWORD(l) == WM_RBUTTONUP || LOWORD(l) == WM_CONTEXTMENU)
             MenuGoster();
+        else if (LOWORD(l) == WM_LBUTTONUP)
+            PanelAc();
         return 0;
 
     case WM_ZATEN_CALISIYOR:
-        BalonGoster(UYGULAMA_ADI, L"Program zaten çalışıyor (saatin yanındaki simge).", NIIF_INFO);
+        /* TR-MEG.exe ikinci kez çalıştırıldı: kontrol panelini aç. */
+        PanelAc();
         return 0;
 
     case WM_CLOSE:
@@ -1687,6 +2004,7 @@ static LRESULT CALLBACK PencereIslevi(HWND h, UINT msg, WPARAM w, LPARAM l)
     case WM_DESTROY:
         /* Çıkış temizliği: açık seçim ekranı, tutturulan pencereler,
          * kısayol kayıtları, tepsi simgesi. */
+        PanelKapat();
         SecimKapat();
         DegistiriciKapat();
         TumunuBirak();
@@ -1701,7 +2019,7 @@ static LRESULT CALLBACK PencereIslevi(HWND h, UINT msg, WPARAM w, LPARAM l)
 }
 
 /* ============================================================================
- * 17) ANA AKIŞ
+ * 18) ANA AKIŞ
  * ========================================================================== */
 
 /* Monitör başına DPI farkındalığı (Per-Monitor V2). Farklı ölçekli
@@ -1729,7 +2047,14 @@ static int AnaProgram(void)
     if (!mutex) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND eski = FindWindowW(PENCERE_SINIFI, NULL);
-        if (eski) PostMessageW(eski, WM_ZATEN_CALISIYOR, 0, 0);
+        if (eski) {
+            /* Çalışan kopyanın paneli öne getirebilmesi için ona izin ver
+             * (kullanıcı bizi başlattığı için ön plan hakkı bizde). */
+            DWORD pid = 0;
+            GetWindowThreadProcessId(eski, &pid);
+            AllowSetForegroundWindow(pid);
+            PostMessageW(eski, WM_ZATEN_CALISIYOR, 0, 0);
+        }
         CloseHandle(mutex);
         return 0;
     }
@@ -1771,6 +2096,11 @@ static int AnaProgram(void)
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     if (!RegisterClassExW(&wc)) { CloseHandle(mutex); return 1; }
 
+    /* Kontrol paneli: aynı klasik gri arka plan. */
+    wc.lpfnWndProc   = PanelIslevi;
+    wc.lpszClassName = PANEL_SINIFI;
+    if (!RegisterClassExW(&wc)) { CloseHandle(mutex); return 1; }
+
     /* WS_POPUP + gösterilmiyor + WS_EX_TOOLWINDOW: ekranda ve görev
      * çubuğunda hiçbir şey görünmez. */
     g_pencere = CreateWindowExW(WS_EX_TOOLWINDOW, PENCERE_SINIFI, UYGULAMA_ADI, WS_POPUP,
@@ -1790,6 +2120,10 @@ static int AnaProgram(void)
     /* Mesaj döngüsü: GetMessage mesaj gelene kadar iş parçacığını uyutur.
      * Zamanlayıcı ya da yoklama yok; boşta CPU kullanımı %0. */
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        /* Kontrol paneli açıksa Tab / Boşluk / Esc gibi iletişim kutusu
+         * tuşlarını Windows'un yerleşik işleyicisi karşılasın. */
+        if (g_panel.pencere && IsDialogMessageW(g_panel.pencere, &msg))
+            continue;
         /* TranslateMessage: yalnızca KENDİ pencerelerimize (arama kutusu,
          * kontrol paneli) gelen tuşları karaktere çevirir. Diğer
          * programların tuşları bu kuyruğa hiç gelmez. */

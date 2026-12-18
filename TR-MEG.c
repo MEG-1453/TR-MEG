@@ -36,8 +36,13 @@
  *     kaydedilmez; log yoktur, ağ kodu yoktur. Kayıt defterine yalnızca
  *     kullanıcının kontrol panelinde değiştirdiği açık/kapalı ayarları yazılır
  *     (HKCU\Software\TR-MEG).
- *   - Görünür pencere, zamanlayıcı ve meşgul döngü yoktur: GetMessage mesaj
- *     gelene kadar iş parçacığını uyutur, boşta CPU %0'dır.
+ *   - Tek pencere bildirimi: yalnızca tutturulmuş pencere varken Windows'tan
+ *     "öndeki pencere değişti" bildirimi alınır (SetWinEventHook,
+ *     EVENT_SYSTEM_FOREGROUND), çünkü bazı programlar (ör. Windows Terminal)
+ *     odak değişince kenarlık rengimizi siler. Bildirimde yalnızca pencere
+ *     tanıtıcısı gelir: tuş, başlık, içerik yok; hiçbir şey saklanmaz.
+ *   - Görünür pencere, sürekli zamanlayıcı ve meşgul döngü yoktur: GetMessage
+ *     mesaj gelene kadar iş parçacığını uyutur, boşta CPU %0'dır.
  *
  * Derleme (x64 Native Tools Command Prompt for VS):
  *   cl /nologo /utf-8 /O1 /GS- /W4 /Zl TR-MEG.c /link /SUBSYSTEM:WINDOWS /ENTRY:Giris /NODEFAULTLIB /MANIFEST:EMBED kernel32.lib user32.lib gdi32.lib shell32.lib advapi32.lib dwmapi.lib
@@ -213,7 +218,9 @@ static BOOL  g_ikonBizim;                    /* ikonu biz mi oluşturduk?       
 static UINT  g_taskbarCreated;               /* Gezgin yeniden başlayınca gelir */
 static BOOL  g_kayitli[KISAYOL_SAYISI];      /* hangi kısayol kaydedilebildi    */
 static BOOL  g_ozellikAcik[OZ_SAYISI];       /* kontrol panelindeki açık/kapalı */
-static BOOL  g_cerceveAcik;                  /* tutturulan pencereye kırmızı çerçeve */
+static BOOL  g_cerceveAcik;                  /* tutturulan pencereye yeşil çerçeve */
+static HWINEVENTHOOK g_onPlanBildirimi;      /* yalnızca tutturulan varken açık */
+static int   g_renkTekrari;                  /* pencere değişiminden sonra kalan yenileme */
 static BOOL  g_balonBekliyor;                /* hata balonu henüz gösterilmedi  */
 static WCHAR g_balonMetni[256];
 static BOOL  g_yolGecerli;                   /* exe yolu okunabildi mi          */
@@ -577,7 +584,7 @@ static void AyarlariYukle(void)
     int oz;
     for (oz = 0; oz < OZ_SAYISI; ++oz)
         g_ozellikAcik[oz] = AyarOku(g_ozellikler[oz].ayar, 1) != 0;
-    g_cerceveAcik = AyarOku(L"KirmiziCerceve", 1) != 0;
+    g_cerceveAcik = AyarOku(L"RenkliCerceve", 1) != 0;
 }
 
 static void OzellikKapanirken(int oz);   /* özelliğe özgü temizlik (aşağıda) */
@@ -1082,11 +1089,23 @@ static void EkranGoruntusuBaslat(void)
  * ----------------------------------------------------------------------------
  * TUTTUR: Öndeki pencereyi "hep üstte" yapar (SetWindowPos + HWND_TOPMOST).
  *   Aynı kısayol tekrar basılınca bırakır. Tutturulan pencerenin kenarlığı
- *   kırmızıya boyanır: bunu Windows'un pencere yöneticisi (DWM) çizer ve
- *   pencere taşınınca kendiliğinden onunla gider; bizim hiçbir şeyi izlememiz
- *   gerekmez. (Windows 11'de görünür; Windows 10'da kenarlık rengi
- *   desteklenmez, pencere yine tutturulur.) Geri bildirim olarak pencere
- *   ve görev çubuğu düğmesi kısaca yanıp söner; bu zamanlamayı Windows yapar.
+ *   zümrüt yeşiline boyanır: bunu Windows'un pencere yöneticisi (DWM) çizer
+ *   ve pencere taşınınca kendiliğinden onunla gider. (Windows 11'de görünür;
+ *   Windows 10'da kenarlık rengi desteklenmez, pencere yine tutturulur.)
+ *   Geri bildirim olarak pencere ve görev çubuğu düğmesi kısaca yanıp söner;
+ *   bu zamanlamayı Windows yapar.
+ *
+ * RENK KORUMA: Bazı programlar (ör. Windows Terminal) fareyle başka
+ *   pencereye geçilince kendi kenarlık rengini yeniden yazar ve bizim
+ *   rengimiz kaybolur. Bu yüzden YALNIZCA tutturulmuş pencere varken Windows'tan
+ *   "öndeki pencere değişti" bildirimi (SetWinEventHook +
+ *   EVENT_SYSTEM_FOREGROUND, süreç dışı) alınır ve renk yeniden yazılır.
+ *   Bu bir klavye kancası DEĞİLDİR: Windows yalnızca öne gelen pencerenin
+ *   tanıtıcısını bildirir; tuş, başlık ya da içerik gelmez, hiçbir şey
+ *   saklanmaz. Program rengi bizden sonra da yazabildiği için ardından
+ *   0,5 sn boyunca 100 ms arayla 5 kez daha yazılır; zamanlayıcı sonra
+ *   kendini kapatır (sürekli çalışan zamanlayıcı yoktur).
+ *   Son tutturulan pencere bırakılınca bildirim de kapatılır.
  *
  * GÖZ AT: Tutturulmuş pencereleri geçici olarak en alta indirir; alttaki
  *   pencerelerle rahatça çalışılır. Tekrar basılınca hepsi yine hep üstte
@@ -1103,7 +1122,8 @@ static void EkranGoruntusuBaslat(void)
  *   - Yönetici olarak çalışan pencerelere Windows güvenliği gereği
  *     erişilemeyebilir; o durumda kullanıcıya bildirilir.
  * ========================================================================== */
-#define CERCEVE_RENGI  RGB(232, 17, 35)
+#define CERCEVE_RENGI  RGB(80, 200, 120)       /* zümrüt yeşili, #50C878 */
+#define ZMN_RENK       1                       /* tek seferlik renk yenileme */
 #define SWP_SADECE_SIRA (SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
 /* Toplu işlemlerde (bırak, göz at, çıkış) isteği karşı pencereye gönderip
  * BEKLEMEYİZ: o program donmuşsa TR-MEG de donmasın. */
@@ -1134,11 +1154,47 @@ static BOOL KabukPenceresiMi(HWND h)
         || lstrcmpW(sinif, L"WorkerW") == 0;
 }
 
-/* Kenarlığı kırmızı yap ya da varsayılana döndür. */
-static void CerceveAyarla(HWND h, BOOL kirmizi)
+/* Kenarlığı yeşil yap ya da varsayılana döndür. */
+static void CerceveAyarla(HWND h, BOOL renkli)
 {
-    COLORREF renk = (kirmizi && g_cerceveAcik) ? CERCEVE_RENGI : DWMWA_COLOR_DEFAULT;
+    COLORREF renk = (renkli && g_cerceveAcik) ? CERCEVE_RENGI : DWMWA_COLOR_DEFAULT;
     DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &renk, sizeof(renk));
+}
+
+/* Tutturulan bütün pencerelerin rengini yeniden yaz. */
+static void RenkleriYenile(void)
+{
+    int i;
+    for (i = 0; i < g_tutturulanSayisi; ++i)
+        if (IsWindow(g_tutturulan[i].pencere))
+            CerceveAyarla(g_tutturulan[i].pencere, TRUE);
+}
+
+/* Windows: "öndeki pencere değişti". Yalnızca pencere tanıtıcısı gelir;
+ * onu da kullanmıyoruz, yalnızca rengi yeniden yazıyoruz. */
+static void CALLBACK OnPlanDegisti(HWINEVENTHOOK kanca, DWORD olay, HWND h, LONG nesne,
+                                   LONG cocuk, DWORD isParcacigi, DWORD zaman)
+{
+    (void)kanca; (void)olay; (void)h; (void)nesne; (void)cocuk; (void)isParcacigi; (void)zaman;
+    RenkleriYenile();
+    /* Program rengi bizden sonra da yazabilir: 0,5 sn boyunca 100 ms arayla
+     * 5 kez daha yaz, sonra zamanlayıcı kendini kapatır. */
+    g_renkTekrari = 5;
+    SetTimer(g_pencere, ZMN_RENK, 100, NULL);
+}
+
+/* Bildirimi yalnızca gerektiğinde aç: tutturulmuş pencere var ve renk açık. */
+static void RenkKorumayiGuncelle(void)
+{
+    BOOL gerekli = g_tutturulanSayisi > 0 && g_cerceveAcik;
+    if (gerekli && !g_onPlanBildirimi) {
+        g_onPlanBildirimi = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                                            NULL, OnPlanDegisti, 0, 0, WINEVENT_OUTOFCONTEXT);
+    } else if (!gerekli && g_onPlanBildirimi) {
+        UnhookWinEvent(g_onPlanBildirimi);
+        g_onPlanBildirimi = NULL;
+        KillTimer(g_pencere, ZMN_RENK);
+    }
 }
 
 static void YanipSondur(HWND h, UINT kez)
@@ -1161,6 +1217,7 @@ static void TutturulanlariAyikla(void)
             g_tutturulan[j++] = g_tutturulan[i];
     g_tutturulanSayisi = j;
     if (j == 0) g_gozAtAcik = FALSE;
+    RenkKorumayiGuncelle();
 }
 
 static int TutturulanBul(HWND h)
@@ -1195,6 +1252,7 @@ static void PencereyiTuttur(HWND h)
     g_tutturulan[g_tutturulanSayisi].zatenUstteydi = zatenUstte;
     ++g_tutturulanSayisi;
     CerceveAyarla(h, TRUE);
+    RenkKorumayiGuncelle();
     YanipSondur(h, 2);
 }
 
@@ -1212,6 +1270,7 @@ static void PencereyiBirak(int i)
         g_tutturulan[i] = g_tutturulan[i + 1];
     --g_tutturulanSayisi;
     if (g_tutturulanSayisi == 0) g_gozAtAcik = FALSE;
+    RenkKorumayiGuncelle();
 }
 
 static void TumunuBirak(void)
@@ -1273,15 +1332,14 @@ static void GozAtDegistir(void)
     TepsiIpucuGuncelle();
 }
 
-/* Panelden "kırmızı çerçeve" ayarı değişince tutturulanlara uygula. */
+/* Panelden "renkli kenarlık" ayarı değişince tutturulanlara uygula. */
 static void CerceveAyariniUygula(BOOL acik)
 {
-    int i;
     g_cerceveAcik = acik;
-    AyarYaz(L"KirmiziCerceve", acik ? 1 : 0);
+    AyarYaz(L"RenkliCerceve", acik ? 1 : 0);
     TutturulanlariAyikla();
-    for (i = 0; i < g_tutturulanSayisi; ++i)
-        CerceveAyarla(g_tutturulan[i].pencere, TRUE);
+    RenkleriYenile();
+    RenkKorumayiGuncelle();
 }
 
 /* ============================================================================
@@ -1362,6 +1420,7 @@ static HWND DenetimOlustur(HWND ebeveyn, DWORD exStil, const WCHAR *sinif, const
 
 typedef struct {
     HWND  h;
+    BOOL  ustte;               /* TR-MEG ile tutturulmuş: yeşil "ÜSTTE" etiketi */
     WCHAR metin[240];          /* "Başlık   —   program" */
 } PENCERE_OGESI;
 
@@ -1423,10 +1482,49 @@ static BOOL CALLBACK DegistiriciTopla(HWND h, LPARAM l)
     GetWindowTextW(h, baslik, ARRAYSIZE(baslik));
     ProgramAdi(h, program, ARRAYSIZE(program));
     o = &g_deg.ogeler[g_deg.sayi++];
-    o->h = h;
-    wsprintfW(o->metin, L"%s%s   \x2014   %s",
-              TutturulanBul(h) >= 0 ? L"[T] " : L"", baslik, program[0] ? program : L"?");
+    o->h     = h;
+    o->ustte = TutturulanBul(h) >= 0;
+    wsprintfW(o->metin, L"%s   \x2014   %s", baslik, program[0] ? program : L"?");
     return TRUE;
+}
+
+/* Liste satırını çiz: tutturulmuş pencerelerin başında zümrüt yeşili
+ * "ÜSTTE" etiketi; diğerleri aynı hizadan başlar. */
+static void DegistiriciSatirCiz(const DRAWITEMSTRUCT *d)
+{
+    static const WCHAR ETIKET[] = L"ÜSTTE";
+    RECT    r = d->rcItem, etiket, yazi;
+    BOOL    secili = (d->itemState & ODS_SELECTED) != 0;
+    int     pay = Olcek(6, PencereDpi(d->hwndItem));
+    HGDIOBJ eskiFont;
+    LRESULT i;
+    SIZE    boyut;
+
+    FillRect(d->hDC, &r, GetSysColorBrush(secili ? COLOR_HIGHLIGHT : COLOR_WINDOW));
+    if (d->itemID == (UINT)-1) return;
+    i = SendMessageW(d->hwndItem, LB_GETITEMDATA, d->itemID, 0);
+    if (i < 0 || i >= g_deg.sayi) return;
+
+    eskiFont = SelectObject(d->hDC, g_deg.font);
+    SetBkMode(d->hDC, TRANSPARENT);
+    GetTextExtentPoint32W(d->hDC, ETIKET, ARRAYSIZE(ETIKET) - 1, &boyut);
+    etiket.left   = r.left + pay;
+    etiket.right  = etiket.left + boyut.cx + 2 * pay;
+    etiket.top    = r.top + pay / 2;
+    etiket.bottom = r.bottom - pay / 2;
+    if (g_deg.ogeler[i].ustte) {
+        SetDCBrushColor(d->hDC, CERCEVE_RENGI);
+        FillRect(d->hDC, &etiket, (HBRUSH)GetStockObject(DC_BRUSH));
+        SetTextColor(d->hDC, RGB(0, 0, 0));
+        DrawTextW(d->hDC, ETIKET, -1, &etiket, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
+    yazi       = r;
+    yazi.left  = etiket.right + pay;
+    yazi.right = r.right - pay;
+    SetTextColor(d->hDC, GetSysColor(secili ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
+    DrawTextW(d->hDC, g_deg.ogeler[i].metin, -1, &yazi,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(d->hDC, eskiFont);
 }
 
 /* Büyük/küçük harf duyarsız "içinde geçiyor mu?" (aranan zaten küçük harf). */
@@ -1534,6 +1632,26 @@ static LRESULT CALLBACK DegistiriciIslevi(HWND h, UINT msg, WPARAM w, LPARAM l)
     case WM_DEG_GEC:
         if (g_deg.pencere == h) DegistiriciSeciliyeGec();
         return 0;
+    case WM_MEASUREITEM: {                      /* satır yüksekliği: yazı + pay */
+        MEASUREITEMSTRUCT *m = (MEASUREITEMSTRUCT *)l;
+        if (m->CtlID == ID_LISTE && g_deg.font) {
+            TEXTMETRICW tm;
+            HDC     dc = GetDC(h);
+            HGDIOBJ eski = SelectObject(dc, g_deg.font);
+            GetTextMetricsW(dc, &tm);
+            SelectObject(dc, eski);
+            ReleaseDC(h, dc);
+            m->itemHeight = (UINT)(tm.tmHeight + Olcek(8, PencereDpi(h)));
+            return TRUE;
+        }
+        break;
+    }
+    case WM_DRAWITEM:
+        if (((const DRAWITEMSTRUCT *)l)->CtlID == ID_LISTE) {
+            DegistiriciSatirCiz((const DRAWITEMSTRUCT *)l);
+            return TRUE;
+        }
+        break;
     case WM_ACTIVATE:
         if (LOWORD(w) == WA_INACTIVE && g_deg.pencere == h)
             PostMessageW(h, WM_CLOSE, 0, 0);
@@ -1584,10 +1702,11 @@ static void DegistiriciAc(void)
     g_deg.arama = DenetimOlustur(g_deg.pencere, WS_EX_CLIENTEDGE, L"EDIT", L"",
                                  ES_AUTOHSCROLL, ID_ARAMA, g_deg.font);
     g_deg.liste = DenetimOlustur(g_deg.pencere, WS_EX_CLIENTEDGE, L"LISTBOX", L"",
-                                 WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS,
+                                 WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS
+                                 | LBS_OWNERDRAWFIXED,
                                  ID_LISTE, g_deg.font);
     g_deg.ipucu = DenetimOlustur(g_deg.pencere, 0, L"STATIC",
-                                 L"Yazarak ara   \x00B7   Yukarı/Aşağı: seç   \x00B7   Enter: geç   \x00B7   Esc: kapat",
+                                 L"Yazarak ara   \x00B7   Yukarı/Aşağı: seç   \x00B7   Enter: geç   \x00B7   Esc: kapat   \x00B7   ÜSTTE: tutturulmuş",
                                  SS_LEFT, 0, g_deg.font);
     if (!g_deg.arama || !g_deg.liste) { DegistiriciKapat(); return; }
     g_deg.eskiAramaIslevi = (WNDPROC)SetWindowLongPtrW(g_deg.arama, GWLP_WNDPROC, (LONG_PTR)AramaIslevi);
@@ -1662,7 +1781,7 @@ static void SiraylaGec(BOOL asagi)
  *     da "Başka program kullanıyor" gösterir.
  *   - Tutturulmuş pencereler listelenir; buradan bırakılabilir, çift tıkla
  *     öne getirilebilir. (Başlıklar yalnızca panel açıkken okunur.)
- *   - Genel: kırmızı çerçeve, Windows açılınca başlat.
+ *   - Genel: yeşil kenarlık, Windows açılınca başlat.
  *
  * Tab ile denetimler arasında gezilir, Boşluk onay kutusunu değiştirir,
  * Esc paneli kapatır (IsDialogMessage).
@@ -1927,7 +2046,7 @@ static void PanelAc(void)
                    ID_TLISTE, NULL);
     DenetimOlustur(p, 0, L"BUTTON", L"Bırak",        BS_PUSHBUTTON | WS_TABSTOP, ID_BIRAK, NULL);
     DenetimOlustur(p, 0, L"BUTTON", L"Tümünü bırak", BS_PUSHBUTTON | WS_TABSTOP, ID_TUMUNU, NULL);
-    DenetimOlustur(p, 0, L"BUTTON", L"Tutturulan pencerenin kenarlığını kırmızı yap (Windows 11)",
+    DenetimOlustur(p, 0, L"BUTTON", L"Tutturulan pencerenin kenarlığını yeşil yap (Windows 11)",
                    BS_AUTOCHECKBOX | WS_TABSTOP, ID_CERCEVE, NULL);
     DenetimOlustur(p, 0, L"BUTTON", L"Windows açılınca başlat",
                    BS_AUTOCHECKBOX | WS_TABSTOP, ID_BASLANGIC, NULL);
@@ -1992,6 +2111,15 @@ static LRESULT CALLBACK PencereIslevi(HWND h, UINT msg, WPARAM w, LPARAM l)
     }
 
     switch (msg) {
+    case WM_TIMER:
+        /* Kısa süreli renk yenileme (bölüm 12, "renk koruma"): en fazla
+         * 5 kez çalışır, sonra kendini kapatır. */
+        if (w == ZMN_RENK) {
+            if (--g_renkTekrari <= 0) KillTimer(h, ZMN_RENK);
+            RenkleriYenile();
+        }
+        return 0;
+
     case WM_HOTKEY: {
         /* Windows bize yalnızca kısayol kimliğini söyler; başka tuş görmeyiz. */
         int i = (int)w - 1;
@@ -2049,6 +2177,23 @@ static void DpiFarkindaligiAc(void)
     if (!islev || !islev(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
         SetProcessDPIAware();
 }
+
+/* "TR-MEG.exe /panel": masaüstü kısayolu için. Program kapalıysa açılır ve
+ * paneli gösterir; açıksa (ikinci kopya) zaten paneli açtırır. Windows
+ * açılışındaki başlatmada parametre yoktur, panel açılmaz. */
+static BOOL PanelIstendiMi(void)
+{
+    const WCHAR *k = GetCommandLineW();
+    if (*k == L'"') {                              /* tırnaklı exe yolunu atla */
+        for (++k; *k && *k != L'"'; ++k) ;
+        if (*k) ++k;
+    } else {
+        while (*k && *k != L' ' && *k != L'\t') ++k;
+    }
+    while (*k == L' ' || *k == L'\t') ++k;
+    return lstrcmpiW(k, L"/panel") == 0 || lstrcmpiW(k, L"-panel") == 0;
+}
+
 static int AnaProgram(void)
 {
     HINSTANCE   hi = GetModuleHandleW(NULL);
@@ -2057,7 +2202,7 @@ static int AnaProgram(void)
     MSG         msg;
 
     /* Tek kopya: aynı adlı mutex zaten varsa başka bir kopya çalışıyordur.
-     * O kopyaya "zaten çalışıyorum" balonu göstermesini söyleyip çıkarız. */
+     * O kopyaya kontrol panelini açmasını söyleyip çıkarız. */
     mutex = CreateMutexW(NULL, FALSE, MUTEX_ADI);
     if (!mutex) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -2131,9 +2276,12 @@ static int AnaProgram(void)
     KisayollariKaydet();
     TepsiSimgesiEkle();
     BellekKirp();
+    if (PanelIstendiMi()) PanelAc();
 
     /* Mesaj döngüsü: GetMessage mesaj gelene kadar iş parçacığını uyutur.
-     * Zamanlayıcı ya da yoklama yok; boşta CPU kullanımı %0. */
+     * Sürekli çalışan zamanlayıcı ya da yoklama yok; boşta CPU kullanımı %0.
+     * (Tek istisna: tutturulmuş pencere varken, pencere değişiminden sonra
+     * 0,5 sn süren renk yenileme; bkz. bölüm 12.) */
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         /* Kontrol paneli açıksa Tab / Boşluk / Esc gibi iletişim kutusu
          * tuşlarını Windows'un yerleşik işleyicisi karşılasın. */

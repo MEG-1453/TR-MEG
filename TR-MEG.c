@@ -1,9 +1,17 @@
 /*
  * TR-MEG.c
  * ----------------------------------------------------------------------------
- * İki iş yapan küçük bir Windows tepsi aracı:
- *   1) ABD (US) klavye düzeninde Alt + harf ile Türkçe karakter yazar.
- *   2) Ctrl + Alt + S ile alan seçerek ekran görüntüsü alır (yalnızca panoya).
+ * Küçük bir Windows tepsi aracı:
+ *   1) Ctrl + Alt + S ile alan seçerek ekran görüntüsü alır (yalnızca panoya).
+ *   2) ABD (US) klavye düzeninde Alt + harf ile Türkçe karakter yazar.
+ *   3) Pencere araçları:
+ *        Ctrl + Alt + T        öndeki pencereyi tuttur / bırak (hep üstte)
+ *        Ctrl + Alt + G        göz at: tutturulanları geçici olarak alta indir
+ *        Ctrl + Alt + W        pencere değiştirici (yazarak arama)
+ *        Ctrl + Alt + Aşağı    öndeki pencereyi alta gönder, sıradakine geç
+ *        Ctrl + Alt + Yukarı   en alttaki pencereyi öne getir
+ *   4) Klasik bir kontrol paneli: her özellik açılıp kapatılabilir
+ *      (tepsi simgesine sol tık ya da exe'yi ikinci kez çalıştırmak).
  *
  *   Alt + C = ç    Alt + Shift + C = Ç
  *   Alt + G = ğ    Alt + Shift + G = Ğ
@@ -20,11 +28,14 @@
  * TASARIM KURALLARI
  *   - Saf C + yalnızca Win32 API. C çalışma zamanı (CRT) bile bağlanmaz
  *     (/NODEFAULTLIB); bu yüzden exe yalnızca Windows'un kendi DLL'lerini
- *     içe aktarır: kernel32, user32, gdi32, shell32, advapi32.
+ *     içe aktarır: kernel32, user32, gdi32, shell32, advapi32, dwmapi.
  *   - Klavye DİNLENMEZ. Hook, Raw Input veya GetAsyncKeyState yoktur. Program
- *     yalnızca RegisterHotKey ile kaydettiği 12 kombinasyondan haberdar olur;
+ *     yalnızca RegisterHotKey ile kaydettiği 18 kombinasyondan haberdar olur;
  *     Windows ona sadece "şu kısayola basıldı" (WM_HOTKEY) mesajı gönderir.
- *   - Hiçbir şey kaydedilmez, log yoktur, ağ kodu yoktur.
+ *   - Hiçbir tuş, karakter, pencere başlığı ya da kullanım bilgisi
+ *     kaydedilmez; log yoktur, ağ kodu yoktur. Kayıt defterine yalnızca
+ *     kullanıcının kontrol panelinde değiştirdiği açık/kapalı ayarları yazılır
+ *     (HKCU\Software\TR-MEG).
  *   - Görünür pencere, zamanlayıcı ve meşgul döngü yoktur: GetMessage mesaj
  *     gelene kadar iş parçacığını uyutur, boşta CPU %0'dır.
  *
@@ -1421,7 +1432,7 @@ static BOOL CALLBACK DegistiriciTopla(HWND h, LPARAM l)
 /* Büyük/küçük harf duyarsız "içinde geçiyor mu?" (aranan zaten küçük harf). */
 static BOOL IcindeGeciyor(const WCHAR *metin, const WCHAR *aranan)
 {
-    static WCHAR kucuk[240];
+    WCHAR kucuk[240];          /* yığında: işlev bitince başlık kopyası kalmaz */
     int i, j, n;
     lstrcpynW(kucuk, metin, ARRAYSIZE(kucuk));
     n = lstrlenW(kucuk);
@@ -1464,7 +1475,11 @@ static void DegistiriciKapat(void)
         DestroyWindow(p);
     }
     if (g_deg.font)   DeleteObject(g_deg.font);
-    if (g_deg.ogeler) HeapFree(GetProcessHeap(), 0, g_deg.ogeler);
+    if (g_deg.ogeler) {
+        /* Pencere başlıklarını serbest bırakmadan önce sil: bellekte iz kalmasın. */
+        SecureZeroMemory(g_deg.ogeler, sizeof(PENCERE_OGESI) * LISTE_EN_FAZLA);
+        HeapFree(GetProcessHeap(), 0, g_deg.ogeler);
+    }
     memset(&g_deg, 0, sizeof(g_deg));
     BellekKirp();
 }

@@ -99,6 +99,8 @@ void * __cdecl memcpy(void *hedef, const void *kaynak, size_t adet)
 #define KMT_CIKIS           101            /* menü: Çıkış                           */
 
 #define SECIM_SINIFI        L"TR-MEG_EkranSecimi"
+#define DEGISTIRICI_SINIFI  L"TR-MEG_PencereDegistirici"
+#define WM_DEG_GEC          (WM_APP + 3)   /* değiştirici: seçili pencereye geç     */
 
 /* Kullanıcının açıp kapattığı özellik ayarları burada DWORD olarak durur.
  * Yalnızca kullanıcı bir ayarı değiştirdiğinde yazılır; kullanım verisi değildir. */
@@ -176,6 +178,9 @@ static const KISAYOL g_kisayollar[] = {
     { AS,      'U', OZ_TURKCE, IS_KARAKTER, 0x00DC, L"Alt+Shift+U" },  /* Ü */
     { CA,      'T', OZ_TUTTUR, IS_TUTTUR,   0,      L"Ctrl+Alt+T"  },
     { CA,      'G', OZ_GOZAT,  IS_GOZAT,    0,      L"Ctrl+Alt+G"  },
+    { CA,      'W',     OZ_DEGISTIRICI, IS_DEGISTIRICI, 0, L"Ctrl+Alt+W"     },
+    { CA,      VK_DOWN, OZ_SIRALI,      IS_ASAGI,       0, L"Ctrl+Alt+Aşağı" },
+    { CA,      VK_UP,   OZ_SIRALI,      IS_YUKARI,      0, L"Ctrl+Alt+Yukarı" },
 };
 #undef CA
 #undef AS
@@ -1252,7 +1257,369 @@ static void CerceveAyariniUygula(BOOL acik)
 }
 
 /* ============================================================================
- * KISAYOL YÖNLENDİRME VE ÖZELLİK TEMİZLİĞİ
+ * 13) KLASİK GÖRÜNÜM YARDIMCILARI (pencere değiştirici ve kontrol paneli)
+ * ----------------------------------------------------------------------------
+ * Pencereler Windows'un yerleşik klasik denetimleriyle (EDIT, LISTBOX,
+ * BUTTON) ve XP'nin yazı tipi Tahoma ile çizilir. Ölçüler ekranın DPI
+ * değerine göre büyütülür; yüksek çözünürlükte de net görünür.
+ * ========================================================================== */
+static UINT PencereDpi(HWND h)
+{
+    typedef UINT (WINAPI *DPI_OKU)(HWND);
+    static DPI_OKU islev;
+    static BOOL    denendi;
+    UINT dpi = 0;
+    if (!denendi) {
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        islev   = u ? (DPI_OKU)GetProcAddress(u, "GetDpiForWindow") : NULL;  /* Win10 1607+ */
+        denendi = TRUE;
+    }
+    if (islev && h) dpi = islev(h);
+    if (!dpi) {
+        HDC dc = GetDC(NULL);
+        dpi = (UINT)GetDeviceCaps(dc, LOGPIXELSY);
+        ReleaseDC(NULL, dc);
+    }
+    return dpi ? dpi : 96;
+}
+
+static int Olcek(int deger, UINT dpi) { return MulDiv(deger, (int)dpi, 96); }
+
+static HFONT KlasikFont(UINT dpi, int punto, BOOL kalin)
+{
+    return CreateFontW(-MulDiv(punto, (int)dpi, 72), 0, 0, 0, kalin ? FW_BOLD : FW_NORMAL,
+                       FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Tahoma");
+}
+
+static HWND DenetimOlustur(HWND ebeveyn, DWORD exStil, const WCHAR *sinif, const WCHAR *metin,
+                           DWORD stil, int id, HFONT font)
+{
+    HWND h = CreateWindowExW(exStil, sinif, metin, WS_CHILD | WS_VISIBLE | stil, 0, 0, 0, 0,
+                             ebeveyn, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
+    if (h && font) SendMessageW(h, WM_SETFONT, (WPARAM)font, FALSE);
+    return h;
+}
+
+/* ============================================================================
+ * 14) PENCERE DEĞİŞTİRİCİ (Ctrl+Alt+W) VE SIRAYLA GEÇİŞ (Ctrl+Alt+Aşağı/Yukarı)
+ * ----------------------------------------------------------------------------
+ * HANGİ PENCERELER: Alt+Tab'deki kurallar (Microsoft'tan Raymond Chen'in
+ *   anlattığı ve ReactOS'un uyguladığı biçimde): görünür, başka sanal
+ *   masaüstünde gizlenmemiş (DWMWA_CLOAKED), araç penceresi değil, sahipli
+ *   değil (WS_EX_APPWINDOW hariç), başlığı olan pencereler.
+ *
+ * DEĞİŞTİRİCİ: Ekranın ortasında küçük bir liste. Pencereler ekrandaki
+ *   sırasıyla (en üstteki önce) gelir; ikinci sıradaki (bir önceki pencere)
+ *   seçili açılır, yani Ctrl+Alt+W ardından Enter "bir önceki pencereye dön"
+ *   demektir. Yazdıkça başlık ve program adına göre süzülür. Yukarı/Aşağı
+ *   ile seçilir, Enter ya da çift tıkla geçilir, Esc ile kapanır. Liste
+ *   açıkken Ctrl+Alt+W'ye tekrar basmak seçimi bir aşağı kaydırır.
+ *
+ * SIRAYLA GEÇİŞ: Ctrl+Alt+Aşağı öndeki pencereyi en alta gönderip altındakini
+ *   öne getirir; Ctrl+Alt+Yukarı en alttakini öne getirir. Tutturulmuş ve
+ *   "hep üstte" pencereler bu sıralamaya katılmaz, yerlerinde kalır.
+ *   Simge durumundaki (küçültülmüş) pencereler atlanır.
+ *
+ * GİZLİLİK: Pencere başlıkları ve program adları yalnızca liste ekrandayken
+ *   okunur, hiçbir yere yazılmaz; liste kapanınca bellekten silinir.
+ *   Başlık GetWindowTextW ile okunur: başka programa mesaj gönderilmez, o
+ *   program donmuş olsa bile değiştirici kilitlenmez. Program adı için süreç
+ *   en düşük yetkiyle (PROCESS_QUERY_LIMITED_INFORMATION) açılır; yalnızca
+ *   exe adı okunur.
+ * ========================================================================== */
+#define LISTE_EN_FAZLA  128
+#define ID_ARAMA        10
+#define ID_LISTE        11
+
+typedef struct {
+    HWND  h;
+    WCHAR metin[240];          /* "Başlık   —   program" */
+} PENCERE_OGESI;
+
+static struct {
+    HWND           pencere, arama, liste, ipucu;
+    HFONT          font;
+    WNDPROC        eskiAramaIslevi;
+    PENCERE_OGESI *ogeler;
+    int            sayi;
+} g_deg;
+
+static HWND g_sira[LISTE_EN_FAZLA];         /* sırayla geçiş için geçici liste */
+
+static BOOL AltTabPenceresiMi(HWND h)
+{
+    LONG_PTR ex;
+    DWORD    gizli = 0;
+    WCHAR    ilk[2];
+
+    if (!IsWindowVisible(h) || BizimPencereMi(h)) return FALSE;
+    ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if (ex & WS_EX_NOACTIVATE) return FALSE;
+    if ((ex & WS_EX_TOOLWINDOW) && !(ex & WS_EX_APPWINDOW)) return FALSE;
+    if (GetWindow(h, GW_OWNER) && !(ex & WS_EX_APPWINDOW)) return FALSE;
+    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &gizli, sizeof(gizli))) && gizli)
+        return FALSE;
+    if (GetWindowTextW(h, ilk, ARRAYSIZE(ilk)) == 0) return FALSE;     /* başlıksız */
+    return !KabukPenceresiMi(h);
+}
+
+/* Pencerenin ait olduğu programın adı ("brave", "WindowsTerminal" ...). */
+static void ProgramAdi(HWND h, WCHAR *hedef, int kapasite)
+{
+    static WCHAR yol[MAX_PATH];
+    DWORD  pid = 0, boyut = ARRAYSIZE(yol);
+    HANDLE surec;
+    hedef[0] = L'\0';
+    GetWindowThreadProcessId(h, &pid);
+    surec = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!surec) return;
+    if (QueryFullProcessImageNameW(surec, 0, yol, &boyut)) {
+        const WCHAR *ad = yol, *p;
+        int uzunluk;
+        for (p = yol; *p; ++p) if (*p == L'\\') ad = p + 1;
+        lstrcpynW(hedef, ad, kapasite);
+        uzunluk = lstrlenW(hedef);
+        if (uzunluk > 4 && lstrcmpiW(hedef + uzunluk - 4, L".exe") == 0)
+            hedef[uzunluk - 4] = L'\0';
+    }
+    CloseHandle(surec);
+}
+
+static BOOL CALLBACK DegistiriciTopla(HWND h, LPARAM l)
+{
+    PENCERE_OGESI *o;
+    WCHAR baslik[180], program[48];
+    (void)l;
+    if (g_deg.sayi >= LISTE_EN_FAZLA || !AltTabPenceresiMi(h)) return TRUE;
+    GetWindowTextW(h, baslik, ARRAYSIZE(baslik));
+    ProgramAdi(h, program, ARRAYSIZE(program));
+    o = &g_deg.ogeler[g_deg.sayi++];
+    o->h = h;
+    wsprintfW(o->metin, L"%s%s   \x2014   %s",
+              TutturulanBul(h) >= 0 ? L"[T] " : L"", baslik, program[0] ? program : L"?");
+    return TRUE;
+}
+
+/* Büyük/küçük harf duyarsız "içinde geçiyor mu?" (aranan zaten küçük harf). */
+static BOOL IcindeGeciyor(const WCHAR *metin, const WCHAR *aranan)
+{
+    static WCHAR kucuk[240];
+    int i, j, n;
+    lstrcpynW(kucuk, metin, ARRAYSIZE(kucuk));
+    n = lstrlenW(kucuk);
+    CharLowerBuffW(kucuk, (DWORD)n);
+    for (i = 0; kucuk[i]; ++i) {
+        for (j = 0; aranan[j] && kucuk[i + j] == aranan[j]; ++j) ;
+        if (!aranan[j]) return TRUE;
+    }
+    return aranan[0] == L'\0';
+}
+
+static void DegistiriciListeyiDoldur(void)
+{
+    WCHAR filtre[128];
+    int   i, n, uzunluk;
+
+    uzunluk = GetWindowTextW(g_deg.arama, filtre, ARRAYSIZE(filtre));
+    CharLowerBuffW(filtre, (DWORD)uzunluk);
+
+    SendMessageW(g_deg.liste, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(g_deg.liste, LB_RESETCONTENT, 0, 0);
+    for (i = 0; i < g_deg.sayi; ++i) {
+        if (uzunluk == 0 || IcindeGeciyor(g_deg.ogeler[i].metin, filtre)) {
+            LRESULT sira = SendMessageW(g_deg.liste, LB_ADDSTRING, 0, (LPARAM)g_deg.ogeler[i].metin);
+            if (sira >= 0) SendMessageW(g_deg.liste, LB_SETITEMDATA, (WPARAM)sira, i);
+        }
+    }
+    SendMessageW(g_deg.liste, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_deg.liste, NULL, TRUE);
+
+    n = (int)SendMessageW(g_deg.liste, LB_GETCOUNT, 0, 0);
+    SendMessageW(g_deg.liste, LB_SETCURSEL, (uzunluk == 0 && n > 1) ? 1 : 0, 0);
+}
+
+static void DegistiriciKapat(void)
+{
+    if (g_deg.pencere) {
+        HWND p = g_deg.pencere;
+        g_deg.pencere = NULL;
+        DestroyWindow(p);
+    }
+    if (g_deg.font)   DeleteObject(g_deg.font);
+    if (g_deg.ogeler) HeapFree(GetProcessHeap(), 0, g_deg.ogeler);
+    memset(&g_deg, 0, sizeof(g_deg));
+    BellekKirp();
+}
+
+/* Seçili pencereye geç. Önce hedefi öne getiriyoruz (tuşa basan biz
+ * olduğumuz için Windows buna izin verir), sonra listeyi kapatıyoruz. */
+static void DegistiriciSeciliyeGec(void)
+{
+    LRESULT sira = SendMessageW(g_deg.liste, LB_GETCURSEL, 0, 0);
+    HWND    hedef = NULL;
+    if (sira != LB_ERR) {
+        LRESULT i = SendMessageW(g_deg.liste, LB_GETITEMDATA, (WPARAM)sira, 0);
+        if (i >= 0 && i < g_deg.sayi) hedef = g_deg.ogeler[i].h;
+    }
+    if (hedef && IsWindow(hedef)) {
+        if (IsIconic(hedef)) ShowWindowAsync(hedef, SW_RESTORE);
+        SetForegroundWindow(hedef);
+    }
+    DegistiriciKapat();
+}
+
+/* Arama kutusu: yazılan karakterler kutuya gider; Yukarı/Aşağı listeye
+ * aktarılır, Enter geçer, Esc kapatır. Bu tuşlar yalnızca bizim kutumuz
+ * odaktayken gelir. */
+static LRESULT CALLBACK AramaIslevi(HWND h, UINT msg, WPARAM w, LPARAM l)
+{
+    if (msg == WM_KEYDOWN) {
+        switch (w) {
+        case VK_UP: case VK_DOWN: case VK_PRIOR: case VK_NEXT:
+            SendMessageW(g_deg.liste, WM_KEYDOWN, w, l);
+            return 0;
+        case VK_RETURN:
+            PostMessageW(g_deg.pencere, WM_DEG_GEC, 0, 0);
+            return 0;
+        case VK_ESCAPE:
+            PostMessageW(g_deg.pencere, WM_CLOSE, 0, 0);
+            return 0;
+        }
+    } else if (msg == WM_CHAR && (w == L'\r' || w == 27)) {
+        return 0;                              /* bip sesini engelle */
+    }
+    return CallWindowProcW(g_deg.eskiAramaIslevi, h, msg, w, l);
+}
+
+static LRESULT CALLBACK DegistiriciIslevi(HWND h, UINT msg, WPARAM w, LPARAM l)
+{
+    switch (msg) {
+    case WM_COMMAND:
+        if (LOWORD(w) == ID_ARAMA && HIWORD(w) == EN_CHANGE)  DegistiriciListeyiDoldur();
+        if (LOWORD(w) == ID_LISTE && HIWORD(w) == LBN_DBLCLK) PostMessageW(h, WM_DEG_GEC, 0, 0);
+        return 0;
+    case WM_DEG_GEC:
+        if (g_deg.pencere == h) DegistiriciSeciliyeGec();
+        return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(w) == WA_INACTIVE && g_deg.pencere == h)
+            PostMessageW(h, WM_CLOSE, 0, 0);
+        break;
+    case WM_CLOSE:
+        if (g_deg.pencere == h) DegistiriciKapat();
+        return 0;
+    }
+    return DefWindowProcW(h, msg, w, l);
+}
+
+static void DegistiriciAc(void)
+{
+    MONITORINFO mi;
+    RECT  alan;
+    UINT  dpi;
+    int   bosluk, genislik, kutuY, satir, listeY, ipucuY, yukseklik;
+    HWND  on = GetForegroundWindow();
+
+    if (g_deg.pencere) {                         /* açıkken: seçimi bir aşağı kaydır */
+        int n = (int)SendMessageW(g_deg.liste, LB_GETCOUNT, 0, 0);
+        int s = (int)SendMessageW(g_deg.liste, LB_GETCURSEL, 0, 0);
+        if (n > 0) SendMessageW(g_deg.liste, LB_SETCURSEL, (WPARAM)((s + 1) % n), 0);
+        return;
+    }
+
+    g_deg.ogeler = (PENCERE_OGESI *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                              sizeof(PENCERE_OGESI) * LISTE_EN_FAZLA);
+    if (!g_deg.ogeler) return;
+    TutturulanlariAyikla();
+    EnumWindows(DegistiriciTopla, 0);            /* ekrandaki sırayla: en üstteki önce */
+
+    /* Öndeki pencerenin bulunduğu ekranın ortasına yerleş. */
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(MonitorFromWindow(on, MONITOR_DEFAULTTOPRIMARY), &mi);
+    alan = mi.rcWork;
+
+    g_deg.pencere = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_DLGMODALFRAME,
+                                    DEGISTIRICI_SINIFI, L"Pencere değiştirici",
+                                    WS_POPUP | WS_DLGFRAME,
+                                    alan.left, alan.top, 100, 100, NULL, NULL,
+                                    GetModuleHandleW(NULL), NULL);
+    if (!g_deg.pencere) { DegistiriciKapat(); return; }
+
+    dpi        = PencereDpi(g_deg.pencere);
+    g_deg.font = KlasikFont(dpi, 11, FALSE);
+    g_deg.arama = DenetimOlustur(g_deg.pencere, WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                 ES_AUTOHSCROLL, ID_ARAMA, g_deg.font);
+    g_deg.liste = DenetimOlustur(g_deg.pencere, WS_EX_CLIENTEDGE, L"LISTBOX", L"",
+                                 WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS,
+                                 ID_LISTE, g_deg.font);
+    g_deg.ipucu = DenetimOlustur(g_deg.pencere, 0, L"STATIC",
+                                 L"Yazarak ara   \x00B7   \x2191\x2193 seç   \x00B7   Enter: geç   \x00B7   Esc: kapat",
+                                 SS_LEFT, 0, g_deg.font);
+    if (!g_deg.arama || !g_deg.liste) { DegistiriciKapat(); return; }
+    g_deg.eskiAramaIslevi = (WNDPROC)SetWindowLongPtrW(g_deg.arama, GWLP_WNDPROC, (LONG_PTR)AramaIslevi);
+
+    /* Yerleşim (DPI'ya göre ölçeklenir) */
+    bosluk   = Olcek(8, dpi);
+    genislik = Olcek(760, dpi);
+    satir    = (int)SendMessageW(g_deg.liste, LB_GETITEMHEIGHT, 0, 0);
+    kutuY    = bosluk;
+    listeY   = kutuY + Olcek(26, dpi) + bosluk;
+    ipucuY   = listeY + satir * 14 + Olcek(6, dpi) + bosluk;
+    yukseklik = ipucuY + Olcek(18, dpi) + bosluk;
+    MoveWindow(g_deg.arama, bosluk, kutuY,  genislik - 2 * bosluk, Olcek(26, dpi), FALSE);
+    MoveWindow(g_deg.liste, bosluk, listeY, genislik - 2 * bosluk, satir * 14 + Olcek(6, dpi), FALSE);
+    MoveWindow(g_deg.ipucu, bosluk, ipucuY, genislik - 2 * bosluk, Olcek(18, dpi), FALSE);
+    {
+        RECT r = { 0, 0, genislik, yukseklik };
+        AdjustWindowRectEx(&r, WS_POPUP | WS_DLGFRAME, FALSE, WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_DLGMODALFRAME);
+        genislik  = r.right - r.left;
+        yukseklik = r.bottom - r.top;
+    }
+    SetWindowPos(g_deg.pencere, HWND_TOPMOST,
+                 alan.left + (alan.right - alan.left - genislik) / 2,
+                 alan.top  + (alan.bottom - alan.top - yukseklik) / 3,
+                 genislik, yukseklik, 0);
+
+    DegistiriciListeyiDoldur();
+    ShowWindow(g_deg.pencere, SW_SHOW);
+    SetForegroundWindow(g_deg.pencere);       /* kısayol bize ön plan hakkı verir */
+    SetFocus(g_deg.arama);
+}
+
+static BOOL CALLBACK SiraTopla(HWND h, LPARAM l)
+{
+    int *n = (int *)l;
+    if (*n < LISTE_EN_FAZLA && AltTabPenceresiMi(h) && !IsIconic(h) && !UstteMi(h))
+        g_sira[(*n)++] = h;
+    return TRUE;
+}
+
+/* Ctrl+Alt+Aşağı / Yukarı */
+static void SiraylaGec(BOOL asagi)
+{
+    HWND on = GetForegroundWindow(), hedef = NULL;
+    int  n = 0, i;
+
+    EnumWindows(SiraTopla, (LPARAM)&n);
+    if (n == 0) return;
+    if (asagi) {
+        for (i = 0; i < n; ++i)
+            if (g_sira[i] != on) { hedef = g_sira[i]; break; }
+    } else {
+        hedef = g_sira[n - 1];
+    }
+    if (!hedef || hedef == on) return;
+
+    SetForegroundWindow(hedef);
+    /* Aşağı: öndeki pencereyi en alta gönder (tutturulmuş/hep üstte değilse). */
+    if (asagi && on && TutturulanBul(on) < 0 && !UstteMi(on) && AltTabPenceresiMi(on))
+        SetWindowPos(on, HWND_BOTTOM, 0, 0, 0, 0, SWP_BEKLEMEDEN);
+}
+
+/* ============================================================================
+ * 15) KISAYOL YÖNLENDİRME VE ÖZELLİK TEMİZLİĞİ
  * ========================================================================== */
 static void KisayolCalistir(const KISAYOL *k)
 {
@@ -1261,13 +1628,18 @@ static void KisayolCalistir(const KISAYOL *k)
     case IS_EKRAN:    EkranGoruntusuBaslat();      break;
     case IS_TUTTUR:   TutturDegistir();            break;
     case IS_GOZAT:    GozAtDegistir();             break;
+    case IS_DEGISTIRICI: DegistiriciAc();          break;
+    case IS_ASAGI:    SiraylaGec(TRUE);            break;
+    case IS_YUKARI:   SiraylaGec(FALSE);           break;
     }
 }
 
 /* Bir özellik panelden kapatılınca, o özelliğin bıraktığı izleri temizler. */
 static void OzellikKapanirken(int oz)
 {
-    if (oz == OZ_TUTTUR) {
+    if (oz == OZ_DEGISTIRICI) {
+        DegistiriciKapat();
+    } else if (oz == OZ_TUTTUR) {
         TumunuBirak();
     } else if (oz == OZ_GOZAT && g_gozAtAcik) {
         GozAtKapat();
@@ -1276,7 +1648,7 @@ static void OzellikKapanirken(int oz)
 }
 
 /* ============================================================================
- * 13) GİZLİ PENCERENİN MESAJ İŞLEYİCİSİ
+ * 16) GİZLİ PENCERENİN MESAJ İŞLEYİCİSİ
  * ----------------------------------------------------------------------------
  * Pencere hiç gösterilmez; yalnızca mesaj almak için vardır. HWND_MESSAGE
  * yerine gizli bir üst düzey pencere kullanılmasının nedeni: Gezgin
@@ -1316,6 +1688,7 @@ static LRESULT CALLBACK PencereIslevi(HWND h, UINT msg, WPARAM w, LPARAM l)
         /* Çıkış temizliği: açık seçim ekranı, tutturulan pencereler,
          * kısayol kayıtları, tepsi simgesi. */
         SecimKapat();
+        DegistiriciKapat();
         TumunuBirak();
         KisayollariSil();
         TepsiSimgesiSil();
@@ -1328,7 +1701,7 @@ static LRESULT CALLBACK PencereIslevi(HWND h, UINT msg, WPARAM w, LPARAM l)
 }
 
 /* ============================================================================
- * 14) ANA AKIŞ
+ * 17) ANA AKIŞ
  * ========================================================================== */
 
 /* Monitör başına DPI farkındalığı (Per-Monitor V2). Farklı ölçekli
@@ -1389,6 +1762,13 @@ static int AnaProgram(void)
     wc.lpfnWndProc   = SecimIslevi;
     wc.lpszClassName = SECIM_SINIFI;
     wc.hCursor       = LoadCursorW(NULL, IDC_CROSS);
+    if (!RegisterClassExW(&wc)) { CloseHandle(mutex); return 1; }
+
+    /* Pencere değiştirici: klasik gri (3B yüz rengi) arka plan. */
+    wc.lpfnWndProc   = DegistiriciIslevi;
+    wc.lpszClassName = DEGISTIRICI_SINIFI;
+    wc.hCursor       = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     if (!RegisterClassExW(&wc)) { CloseHandle(mutex); return 1; }
 
     /* WS_POPUP + gösterilmiyor + WS_EX_TOOLWINDOW: ekranda ve görev

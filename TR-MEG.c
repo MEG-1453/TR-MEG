@@ -812,6 +812,42 @@ typedef struct {
 
 static SECIM g_secim;
 
+/* SEÇİM İMLECİ: Windows'un hazır artı imleci (IDC_CROSS) kendi rengine sahip
+ * değildir; altındaki pikselin rengini TERS çevirir. Karartılmış beyaz orta
+ * gridir (~127) ve tersi de orta gri (~128) olduğundan imleç beyaz alanların
+ * üstünde kaybolur. Bu yüzden kendi artımızı çiziyoruz: siyah çizgi, iki
+ * yanında beyaz kenar. Siyah açık zeminde, beyaz koyu zeminde görünür.
+ * Tek renkli (1 bit) imleç kodlaması, piksel başına iki maske biti:
+ *   VE=0, XOR=0 -> siyah    VE=0, XOR=1 -> beyaz    VE=1, XOR=0 -> saydam */
+static HCURSOR ArtiImlecOlustur(HINSTANCE hi)
+{
+    BYTE ve[64 * 64 / 8], xr[64 * 64 / 8];
+    int n = GetSystemMetrics(SM_CXCURSOR), c, x, y, dx, dy, satir, bayt;
+    BYTE bit;
+    HCURSOR imlec;
+
+    if (n < 16 || n > 64) n = 32;
+    n &= ~15;                     /* satırlar 16 bitin katı olmalı */
+    satir = n / 8;
+    c = n / 2;                    /* sıcak nokta: tam orta */
+    memset(ve, 0xFF, sizeof(ve)); /* başta her yer saydam */
+    memset(xr, 0x00, sizeof(xr));
+
+    for (y = 1; y < n - 1; y++) {
+        for (x = 1; x < n - 1; x++) {
+            dx = x - c; dy = y - c;
+            if (dx < -1 || dx > 1) { if (dy < -1 || dy > 1) continue; }
+            bayt = y * satir + x / 8;
+            bit  = (BYTE)(0x80 >> (x & 7));
+            ve[bayt] &= (BYTE)~bit;  /* görünür piksel */
+            if (!((dx == 0 && y > 1 && y < n - 2) || (dy == 0 && x > 1 && x < n - 2)))
+                xr[bayt] |= bit;     /* çizgi değilse beyaz kenar */
+        }
+    }
+    imlec = CreateCursor(hi, c, c, n, n, ve, xr);
+    return imlec ? imlec : LoadCursorW(NULL, IDC_CROSS);
+}
+
 /* 32 bit, yukarıdan aşağı (top-down) bir DIB oluşturur; piksellere doğrudan
  * erişilebilir (bitler). */
 static HBITMAP DibOlustur(int w, int h, DWORD **bitler)
@@ -2243,10 +2279,11 @@ static int AnaProgram(void)
     wc.lpszClassName = PENCERE_SINIFI;
     if (!RegisterClassExW(&wc)) { CloseHandle(mutex); return 1; }
 
-    /* Ekran görüntüsü seçim penceresinin sınıfı: artı (+) imleç. */
+    /* Ekran görüntüsü seçim penceresinin sınıfı: her zeminde görünen
+     * siyah-beyaz artı (+) imleç (bkz. ArtiImlecOlustur). */
     wc.lpfnWndProc   = SecimIslevi;
     wc.lpszClassName = SECIM_SINIFI;
-    wc.hCursor       = LoadCursorW(NULL, IDC_CROSS);
+    wc.hCursor       = ArtiImlecOlustur(hi);
     if (!RegisterClassExW(&wc)) { CloseHandle(mutex); return 1; }
 
     /* Pencere değiştirici: klasik gri (3B yüz rengi) arka plan. */

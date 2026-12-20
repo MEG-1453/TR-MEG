@@ -54,7 +54,7 @@ Hepsi küçük, klasik bir **kontrol panelinden** tek tek açılıp kapatılabil
 
 ## 📸 Ekran görüntüsü: `Ctrl + Alt + S`
 
-1. `Ctrl + Alt + S`'ye bas. Ekran o anki haliyle donar ve kararır, imleç artı (+) şekline döner.
+1. `Ctrl + Alt + S`'ye bas. Ekran o anki haliyle donar ve kararır, imleç artı (+) şekline döner. Artı, beyaz kenarlı siyah çizgidir; beyaz, gri ya da siyah her zeminde görünür.
 2. Fareyle bir alan çiz ve bırak. Seçilen alan panoya kopyalanır.
 3. İstediğin yere `Ctrl + V` ile yapıştır. Claude Code gibi terminal uygulamalarında `Alt + V` kullanılır.
 
@@ -163,7 +163,7 @@ Ekran görüntüsü sırasında ekranın iki kopyası (normal ve karartılmış)
 ## Nasıl çalışır?
 
 - **Kısayollar** yalnızca `RegisterHotKey` ile kaydedilir. Windows programa sadece "kayıtlı kısayola basıldı" (`WM_HOTKEY`) der. Program başka hiçbir tuşu görmez. Pencere değiştiricinin arama kutusu ve kontrol paneli TR-MEG'in kendi pencereleridir, yalnızca onlar öndeyken yazılanı alırlar.
-- **Ekran görüntüsü:** sanal masaüstü (bütün monitörler) `BitBlt` ile belleğe alınır. Karartılmış kopyası tam ekran bir seçim penceresinde gösterilir. Seçilen alan 24 bit DIB olarak panoya konur. 32 bit verilmez, çünkü bazı programlar alfa kanalı 0 olan görüntüyü saydam sanıp boş yapıştırır.
+- **Ekran görüntüsü:** sanal masaüstü (bütün monitörler) `BitBlt` ile belleğe alınır. Karartılmış kopyası tam ekran bir seçim penceresinde gösterilir. İmleç `CreateCursor` ile kodda çizilir: Windows'un hazır `IDC_CROSS` imleci altındaki rengi ters çevirdiği için karartılmış beyazın (orta gri) üstünde kayboluyordu. Seçilen alan 24 bit DIB olarak panoya konur. 32 bit verilmez, çünkü bazı programlar alfa kanalı 0 olan görüntüyü saydam sanıp boş yapıştırır.
 - **Türkçe karakter:** `SendInput` + `KEYEVENTF_UNICODE` ile gönderilir. Bu yöntem klavye düzeninden bağımsızdır.
 - **Alt sorunu:** Alt basılıyken gönderilen karakter uygulamada menü kısayolu sanılır. Ayrıca harf tuşu kısayol tarafından yutulduğu için Alt bırakılınca menü çubuğu açılır. Program bu yüzden önce atanmamış bir tuşu (`0xE8`, "menü maskesi") basıp bırakır, sonra Alt'ı mantıksal olarak bırakır, en son karakteri gönderir. Hepsi tek, bölünmez bir `SendInput` çağrısında olur.
 - **Tuttur / Göz at:** `SetWindowPos(HWND_TOPMOST / HWND_NOTOPMOST)`. Yeşil kenarlık Windows 11'in `DwmSetWindowAttribute(DWMWA_BORDER_COLOR)` özelliğiyle çizilir. Toplu işlemlerde `SWP_ASYNCWINDOWPOS` kullanılır, böylece donmuş bir program TR-MEG'i bekletemez.

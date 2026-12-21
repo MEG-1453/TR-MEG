@@ -75,6 +75,8 @@ Hepsi küçük, klasik bir **kontrol panelinden** tek tek açılıp kapatılabil
 
 Not Defteri, Word, tarayıcılar, VS Code ve Windows Terminal dahil her uygulamada çalışır.
 
+> **İpucu: Alt + Shift klavye dilini mi değiştiriyor?** Bunu TR-MEG değil, Windows'un kendi kısayolu yapar. Birden fazla klavye dili yüklüyse, `Alt + Shift`'e basıp harfe basmadan bırakmak dili değiştirir. `Alt + Shift + harf` kısayollarını kullanırken bu can sıkabilir. Kapatmak için: **Ayarlar → Saat ve dil → Yazma → Gelişmiş klavye ayarları → Giriş dili kısayol tuşları → Tuş Sırasını Değiştir → Giriş Dilini Değiştir: Atanmadı**. Dil değiştirmek için `Win + Boşluk` çalışmaya devam eder.
+
 ## 🪟 Pencere araçları
 
 ### 📌 Tuttur: `Ctrl + Alt + T`
